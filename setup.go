@@ -24,7 +24,7 @@ type proxyRow struct {
 // Only expose public endpoint data. Credential fields never enter the
 // text or JSON representation.
 func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
-	var rows []proxyRow
+	rows := []proxyRow{}
 	var current, source string
 	var effective endpoint
 	var selectErr error
@@ -41,7 +41,7 @@ func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
 		if name == current {
 			p = effective
 		}
-		rows = append(rows, proxyRow{Number: i + 1, Name: name, URL: p.protocol + "://" + p.addr, Default: name == f.defaultName(), Previous: name == f.PreviousProxy, Active: name == current})
+		rows = append(rows, proxyRow{Number: i + 1, Name: name, URL: p.protocol + "://" + p.addr, Default: name == f.DefaultProxy, Previous: name == f.PreviousProxy, Active: name == current})
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(rows)
@@ -59,7 +59,9 @@ func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
 		}
 		fmt.Fprintf(out, "%2d %s %-16q %s%s\n", row.Number, mark, row.Name, row.URL, label)
 	}
-	if selectErr != nil {
+	if errors.Is(selectErr, errNoProxy) {
+		fmt.Fprintln(out, "尚未设置默认代理。运行 ssh-ferry setup NAME URL 或选择已保存的节点。")
+	} else if selectErr != nil {
 		fmt.Fprintf(out, "当前代理不可用（%v），请重新选择。\n", selectErr)
 	} else if current == "" {
 		fmt.Fprintln(out, "当前为 direct 模式，不使用代理。")
@@ -75,8 +77,8 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	status := map[string]string{"mode": c.mode, "config": path, "default": f.defaultName(), "previous": f.PreviousProxy, "default_source": f.defaultSource(), "cache": c.cache.mode}
-	if c.mode != "direct" {
+	status := map[string]string{"mode": c.mode, "config": path, "default": f.DefaultProxy, "previous": f.PreviousProxy, "default_source": f.defaultSource(), "cache": c.cache.mode}
+	if c.mode != "direct" && c.proxyName != "" {
 		status["effective"], status["proxy"], status["source"] = c.proxyName, c.proxyName, c.proxySource
 		status["url"] = c.proxy.protocol + "://" + c.proxy.addr
 		status["credential"], status["credential_source"] = c.proxy.credentialStatus()
@@ -91,12 +93,15 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	if f.PreviousProxy != "" {
 		fmt.Fprintf(out, "Previous %q\n", f.PreviousProxy)
 	}
-	if c.mode != "direct" {
+	if c.mode != "direct" && c.proxyName != "" {
 		fmt.Fprintf(out, "Effective %q  %s (%s)\n", c.proxyName, status["url"], c.proxySource)
 		fmt.Fprintf(out, "Credential %s (%s)\n", status["credential"], status["credential_source"])
 		if status["upgrade"] != "" {
 			fmt.Fprintf(out, "检测到旧格式凭据（%s），运行 ssh-ferry auth upgrade 可加密保存。\n", status["upgrade"])
 		}
+	}
+	if c.mode != "direct" && c.proxyName == "" {
+		fmt.Fprintln(out, "尚未选择代理。运行 ssh-ferry setup NAME URL。")
 	}
 	fmt.Fprintf(out, "Cache    %s\nConfig   %s\n", c.cache.mode, path)
 	return nil
@@ -181,9 +186,11 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 		}
 		choose := action == "setup" && key != ""
 		if action == "setup" && key == "" {
-			key = f.defaultName()
-			if _, err := parseEndpoint(f.proxySpec(key), ""); err != nil {
-				return err
+			key = f.DefaultProxy
+			if key != "" {
+				if _, err := parseEndpoint(f.proxySpec(key), ""); err != nil {
+					return err
+				}
 			}
 			if !*pipe && !*fromEnv {
 				if err := f.listProxies(stderr, false); err != nil {
@@ -199,6 +206,9 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 					choose = true
 				}
 			}
+		}
+		if key == "" {
+			return errNoProxy
 		}
 		if choose {
 			key, err = f.selectName(key, true)
@@ -269,7 +279,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	if action == "use" || action == "switch" {
 		fmt.Fprintf(stderr, "Default proxy  %q\n", key)
 	} else {
-		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", key, path, f.defaultName())
+		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", key, path, f.DefaultProxy)
 	}
 	if os.Getenv("SSH_PROXY_SERVER") != "" {
 		fmt.Fprintln(stderr, "SSH_PROXY_SERVER overrides the saved default.")

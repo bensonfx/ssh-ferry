@@ -10,12 +10,12 @@ import (
 )
 
 func TestFerryProtocol(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	c, err := loadConfig(options{}, "ferry://proxy.example.org")
 	if err != nil || c.mode != "auto" || c.proxy.protocol != "ferry" || c.proxy.addr != "proxy.example.org:443" {
 		t.Fatal(c.proxy, err)
 	}
-	c, err = loadConfig(options{protocol: "ferry"}, "gsjp")
+	c, err = loadConfig(options{protocol: "ferry"}, "beta")
 	if err != nil || c.proxy.protocol != "ferry" {
 		t.Fatal(c.proxy, err)
 	}
@@ -43,17 +43,17 @@ func TestRejectAutoProtocol(t *testing.T) {
 	if _, err := loadConfig(options{protocol: "ferry"}, oldURL); err == nil {
 		t.Fatal("override accepted the old URL scheme")
 	}
-	if _, err := loadConfig(options{protocol: "auto"}, "gsjp"); err == nil {
+	if _, err := loadConfig(options{protocol: "auto"}, "beta"); err == nil {
 		t.Fatal("accepted --protocol auto")
 	}
 	t.Setenv("SSH_PROXY_PROTOCOL", "auto")
-	if _, err := loadConfig(options{}, "gsjp"); err == nil {
+	if _, err := loadConfig(options{}, "beta"); err == nil {
 		t.Fatal("accepted old environment variable value")
 	}
 }
 
 func TestProxyShortcuts(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	runCLI := func(args ...string) string {
 		t.Helper()
 		var out bytes.Buffer
@@ -79,7 +79,7 @@ func TestProxyShortcuts(t *testing.T) {
 		t.Fatal(rows)
 	}
 	runCLI("-")
-	if !strings.Contains(runCLI("status"), "ecsbj") {
+	if !strings.Contains(runCLI("status"), "alpha") {
 		t.Fatal("previous")
 	}
 	runCLI("-")
@@ -87,21 +87,21 @@ func TestProxyShortcuts(t *testing.T) {
 		t.Fatal("toggle")
 	}
 	runCLI("2")
-	if !strings.Contains(runCLI("status"), "gsjp") {
+	if !strings.Contains(runCLI("status"), "beta") {
 		t.Fatal("number")
 	}
 	path, _ := configPath("")
 	before, _ := os.ReadFile(path)
-	for _, unknown := range []string{"0", "999", "gs", "new.example.org:443"} {
+	for _, unknown := range []string{"0", "999", "be", "new.example.org:443"} {
 		if err := run([]string{unknown}, nil, io.Discard, io.Discard); err == nil {
 			t.Fatal(unknown)
 		}
 	}
-	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	t.Setenv("SSH_PROXY_SERVER", "delta")
 	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
 	t.Setenv("PROXY_AUTH", "private-placeholder")
 	var status map[string]string
-	if err := json.Unmarshal([]byte(runCLI("status", "--json")), &status); err != nil || status["proxy"] != "gssg" || status["url"] != "ferry://sg.globalstaros.com:443" {
+	if err := json.Unmarshal([]byte(runCLI("status", "--json")), &status); err != nil || status["proxy"] != "delta" || status["url"] != "ferry://delta.example.com:443" {
 		t.Fatal(status, err)
 	}
 	after, _ := os.ReadFile(path)
@@ -144,7 +144,7 @@ func TestShortTokenSetup(t *testing.T) {
 }
 
 func TestLegacyHostNames(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	t.Setenv("SSH_PROXY_MODE", "proxy")
 	t.Setenv("PROXY_AUTH", "broken-value")
 	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "add"} {
@@ -156,7 +156,7 @@ func TestLegacyHostNames(t *testing.T) {
 }
 
 func TestSelectionSources(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	cli := func(args ...string) string {
 		t.Helper()
 		var out bytes.Buffer
@@ -166,15 +166,15 @@ func TestSelectionSources(t *testing.T) {
 		return out.String()
 	}
 	cli("add", "aaa", "https://example.org")
-	if !strings.Contains(cli("status"), `"ecsbj" (builtin)`) {
+	if !strings.Contains(cli("status"), `"alpha" (config)`) {
 		t.Fatal("sort changed default")
 	}
-	cli("gsjp")
-	if !strings.Contains(cli("status"), `"gsjp" (config)`) {
-		t.Fatal("exact name did not select gsjp")
+	cli("beta")
+	if !strings.Contains(cli("status"), `"beta" (config)`) {
+		t.Fatal("exact name did not select beta")
 	}
 	before := cli("status", "--json")
-	for _, name := range []string{"gs", "gsj", "gss", "GSJP", "gs*", "^gsjp$"} {
+	for _, name := range []string{"be", "bet", "del", "BETA", "be*", "^beta$"} {
 		for _, args := range [][]string{{name}, {"proxy", "switch", name}} {
 			if err := run(args, nil, io.Discard, io.Discard); err == nil {
 				t.Fatalf("accepted non-exact selection %q", args)
@@ -184,7 +184,7 @@ func TestSelectionSources(t *testing.T) {
 			}
 		}
 	}
-	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	t.Setenv("SSH_PROXY_SERVER", "delta")
 	var rows []proxyRow
 	if json.Unmarshal([]byte(cli("list", "--json")), &rows) != nil || !rows[2].Default || !rows[3].Active || !rows[1].Previous {
 		t.Fatal(rows)
@@ -194,11 +194,11 @@ func TestSelectionSources(t *testing.T) {
 		t.Fatal("argument precedence")
 	}
 	cli("-")
-	if !strings.Contains(cli("status"), `"gssg"`) {
+	if !strings.Contains(cli("status"), `"delta"`) {
 		t.Fatal("override")
 	}
 	t.Setenv("SSH_PROXY_SERVER", "")
-	if !strings.Contains(cli("status"), `"ecsbj" (config)`) {
+	if !strings.Contains(cli("status"), `"alpha" (config)`) {
 		t.Fatal("history")
 	}
 }

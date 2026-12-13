@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 func TestAliasRules(t *testing.T) {
 	isolated(t)
-	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "a/b", "x:y", "a b", "gs*", "^gsjp$"} {
+	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "a/b", "x:y", "a b", "be*", "^beta$"} {
 		for _, args := range [][]string{{"proxy", "set", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--name", name, "example.org:443"}} {
 			if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err == nil {
 				t.Errorf("accepted %v", args)
@@ -27,16 +30,16 @@ func TestAliasRules(t *testing.T) {
 
 func TestSetupUsesSavedDefault(t *testing.T) {
 	isolated(t)
-	path := writeFile(t, "config.json", []byte(`{"default_proxy":"gsjp","previous_proxy":"gssg"}`))
+	path := writeFile(t, "config.json", []byte(`{"default_proxy":"beta","previous_proxy":"delta","proxies":{"beta":{"url":"https://beta.example.com"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
-	t.Setenv("SSH_PROXY_SERVER", "ecsbj")
+	t.Setenv("SSH_PROXY_SERVER", "alpha")
 	for _, args := range [][]string{{"setup", "--token-stdin"}, {"setup", "--from-env"}} {
 		t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
 		if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
 		var f fileConfig
-		if err := readConfig(path, &f); err != nil || f.DefaultProxy != "gsjp" || f.PreviousProxy != "gssg" || f.Proxies["ecsbj"].URL != "" {
+		if err := readConfig(path, &f); err != nil || f.DefaultProxy != "beta" || f.PreviousProxy != "delta" || f.Proxies["alpha"].URL != "" {
 			t.Fatal("override persisted", err)
 		}
 	}
@@ -44,7 +47,7 @@ func TestSetupUsesSavedDefault(t *testing.T) {
 
 func TestMissingDefaultRecovery(t *testing.T) {
 	isolated(t)
-	path := writeFile(t, "config.json", []byte(`{"default_proxy":"deleted","previous_proxy":"gsjp"}`))
+	path := writeFile(t, "config.json", []byte(`{"default_proxy":"deleted","previous_proxy":"beta","proxies":{"beta":{"url":"https://beta.example.com"},"delta":{"url":"https://delta.example.com"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	if _, err := loadConfig(options{}, ""); err == nil {
 		t.Fatal("silently selected a different node")
@@ -52,31 +55,31 @@ func TestMissingDefaultRecovery(t *testing.T) {
 	if err := run([]string{"list"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal("list must allow recovery", err)
 	}
-	if err := run([]string{"gssg"}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"delta"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var f fileConfig
-	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "gssg" || f.PreviousProxy != "gsjp" {
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "delta" || f.PreviousProxy != "beta" {
 		t.Fatal("invalid history", err)
 	}
 }
 
 func TestLegacyNumberDoesNotShadowIndex(t *testing.T) {
 	isolated(t)
-	path := writeFile(t, "config.json", []byte(`{"proxies":{"2":{"url":"example.org:443"}}}`))
+	path := writeFile(t, "config.json", []byte(`{"proxies":{"2":{"url":"example.org:443"},"alpha":{"url":"https://alpha.example.com"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	if err := run([]string{"2"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var f fileConfig
-	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "ecsbj" {
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "alpha" {
 		t.Fatal("alias shadowed index", err)
 	}
 }
 
 func TestStatusSources(t *testing.T) {
-	isolated(t)
-	t.Setenv("SSH_PROXY_SERVER", "gsjp")
+	exampleNodes(t)
+	t.Setenv("SSH_PROXY_SERVER", "beta")
 	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
 	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
 	var out bytes.Buffer
@@ -84,7 +87,7 @@ func TestStatusSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	var status map[string]string
-	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["default"] != "ecsbj" || status["effective"] != "gsjp" || status["source"] != "SSH_PROXY_SERVER" || status["credential"] != "legacy" || status["cache"] != "safe" {
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["default"] != "alpha" || status["effective"] != "beta" || status["source"] != "SSH_PROXY_SERVER" || status["credential"] != "legacy" || status["cache"] != "safe" {
 		t.Fatal(status, err)
 	}
 	out.Reset()
@@ -125,13 +128,13 @@ func TestEndpointIdentityChanges(t *testing.T) {
 func TestSetupOnlyMigratesSelectedCredential(t *testing.T) {
 	isolated(t)
 	raw := base64.StdEncoding.EncodeToString([]byte(testAuth))
-	path := writeFile(t, "config.json", []byte(`{"proxies":{"gsjp":{"proxy_auth":"`+raw+`"},"gssg":{"proxy_auth":"bad"}}}`))
+	path := writeFile(t, "config.json", []byte(`{"proxies":{"beta":{"url":"https://beta.example.com","proxy_auth":"`+raw+`"},"delta":{"url":"https://delta.example.com","proxy_auth":"bad"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
-	if err := run([]string{"setup", "--token-stdin", "gsjp"}, strings.NewReader("\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"setup", "--token-stdin", "beta"}, strings.NewReader("\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var f fileConfig
-	if err := readConfig(path, &f); err != nil || !strings.HasPrefix(f.Proxies["gsjp"].ProxyAuth, localPrefix) || f.Proxies["gssg"].ProxyAuth != "bad" {
+	if err := readConfig(path, &f); err != nil || !strings.HasPrefix(f.Proxies["beta"].ProxyAuth, localPrefix) || f.Proxies["delta"].ProxyAuth != "bad" {
 		t.Fatal("setup scope", err)
 	}
 	before, _ := os.ReadFile(path)
@@ -141,5 +144,72 @@ func TestSetupOnlyMigratesSelectedCredential(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if !bytes.Equal(before, after) {
 		t.Fatal("failed upgrade modified configuration")
+	}
+}
+
+func TestNoBundledProxies(t *testing.T) {
+	isolated(t)
+	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
+	var out bytes.Buffer
+	if err := run([]string{"list", "--json"}, nil, &out, io.Discard); err != nil || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatal("expected empty proxy registry", err)
+	}
+	c, err := loadConfig(options{}, "")
+	if err != nil || c.proxy.addr != "" || c.preconnect || c.proxyName != "" {
+		t.Fatal("unexpected implicit endpoint", err)
+	}
+	if err := run([]string{"--check", "192.0.2.10", "22"}, nil, io.Discard, io.Discard); !errors.Is(err, errNoProxy) {
+		t.Fatal("unexpected fallback", err)
+	}
+	for _, args := range [][]string{{"check", "example.invalid"}, {"auth", "upgrade"}, {"token", "--from-env"}, {"setup", "--from-env"}} {
+		if err := run(args, nil, io.Discard, io.Discard); !errors.Is(err, errNoProxy) {
+			t.Fatal(args, err)
+		}
+	}
+	if err := run([]string{"setup", "--from-env", "work", "https://proxy.example.com"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	c, err = loadConfig(options{}, "")
+	if err != nil || c.proxyName != "work" || c.proxy.addr != "proxy.example.com:443" {
+		t.Fatal("first setup", err)
+	}
+}
+
+func TestPublishedExamples(t *testing.T) {
+	var f fileConfig
+	if err := readConfig("config.example.json", &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.ProxyAuth != "" {
+		t.Fatal("unexpected credentials")
+	}
+	for _, spec := range f.Proxies {
+		p, err := parseEndpoint(spec, "")
+		if err != nil || spec.ProxyAuth != "" || spec.IdentityFile != "" || spec.ServerName != "" {
+			t.Fatal("unexpected example configuration")
+		}
+		host, _, _ := net.SplitHostPort(p.addr)
+		if !strings.HasSuffix(host, ".example.com") {
+			t.Fatal("only documentation domains are allowed")
+		}
+	}
+}
+
+// Public examples must use reserved documentation hosts. Keep the policy
+// independent of the operator's own network, even in the test fixtures.
+func TestPublicGuideEndpoints(t *testing.T) {
+	pattern := regexp.MustCompile(`(?:https|h2|h3|ferry|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
+	for _, file := range []string{"README.md", "help.go", ".github/workflows/ci.yml"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range pattern.FindAllSubmatch(data, -1) {
+			host := string(m[1])
+			if host == "github.com" || host == "192.0.2.10" || strings.HasSuffix(host, ".example.com") {
+				continue
+			}
+			t.Errorf("%s contains an unexpected endpoint, use a documentation domain", file)
+		}
 	}
 }

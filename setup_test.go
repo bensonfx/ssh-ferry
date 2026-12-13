@@ -78,10 +78,10 @@ func TestSetup(t *testing.T) {
 
 func TestSetupLegacy(t *testing.T) {
 	isolated(t)
-	path := writeFile(t, "config.json", []byte(`{"direct_timeout":"350ms","proxies":{"another":{"url":"h2://example.org"}}}`))
+	path := writeFile(t, "config.json", []byte(`{"direct_timeout":"350ms","proxies":{"another":{"url":"h2://example.org"},"beta":{"url":"https://beta.example.com"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	original := base64.StdEncoding.EncodeToString([]byte(testAuth))
-	if err := run([]string{"setup", "--token-stdin", "gsjp"}, strings.NewReader(original), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"setup", "--token-stdin", "beta"}, strings.NewReader(original), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
@@ -100,9 +100,9 @@ func TestSetupLegacy(t *testing.T) {
 func TestUpgradeOnlyOnRequest(t *testing.T) {
 	isolated(t)
 	raw := base64.StdEncoding.EncodeToString([]byte(testAuth + "\n"))
-	path := writeFile(t, "config.json", []byte(`{"proxy_auth":"`+raw+`","proxies":{"gsjp":{"proxy_auth":"`+raw+`"}}}`))
+	path := writeFile(t, "config.json", []byte(`{"proxy_auth":"`+raw+`","proxies":{"beta":{"url":"https://beta.example.com","proxy_auth":"`+raw+`"},"alpha":{"url":"https://alpha.example.com"},"delta":{"url":"https://delta.example.com"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
-	if err := run([]string{"gsjp"}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"beta"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
@@ -116,7 +116,7 @@ func TestUpgradeOnlyOnRequest(t *testing.T) {
 	if bytes.Contains(data, []byte(raw)) || bytes.Count(data, []byte(localPrefix)) != 2 {
 		t.Fatal("legacy value persisted")
 	}
-	for _, node := range []string{"gsjp", "ecsbj"} {
+	for _, node := range []string{"beta", "alpha"} {
 		c, err := loadConfig(options{}, node)
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +127,7 @@ func TestUpgradeOnlyOnRequest(t *testing.T) {
 		}
 	}
 	t.Setenv("PROXY_AUTH", raw)
-	if err := run([]string{"setup", "--from-env", "gssg"}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"setup", "--from-env", "delta"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(path)
@@ -135,7 +135,7 @@ func TestUpgradeOnlyOnRequest(t *testing.T) {
 		t.Fatal("env migration")
 	}
 	t.Setenv("PROXY_AUTH", "bad")
-	if err := run([]string{"setup", "--from-env", "gssg"}, nil, io.Discard, io.Discard); err == nil {
+	if err := run([]string{"setup", "--from-env", "delta"}, nil, io.Discard, io.Discard); err == nil {
 		t.Fatal("accepted malformed value")
 	}
 	after, _ := os.ReadFile(path)
@@ -145,7 +145,7 @@ func TestUpgradeOnlyOnRequest(t *testing.T) {
 }
 
 func TestUpgradeKeepsSelection(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	var log bytes.Buffer
 	cli := func(args ...string) {
 		t.Helper()
@@ -153,8 +153,8 @@ func TestUpgradeKeepsSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cli("gsjp")
-	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	cli("beta")
+	t.Setenv("SSH_PROXY_SERVER", "delta")
 	raw := base64.StdEncoding.EncodeToString([]byte(testAuth + "\n"))
 	t.Setenv("PROXY_AUTH", raw)
 	cli("status")
@@ -169,7 +169,7 @@ func TestUpgradeKeepsSelection(t *testing.T) {
 	path, _ := configPath("")
 	data, _ := os.ReadFile(path)
 	var f fileConfig
-	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "gsjp" || f.PreviousProxy != "ecsbj" || !strings.HasPrefix(f.Proxies["gssg"].ProxyAuth, localPrefix) {
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "beta" || f.PreviousProxy != "alpha" || !strings.HasPrefix(f.Proxies["delta"].ProxyAuth, localPrefix) {
 		t.Fatal("wrong selection", err)
 	}
 	cli("auth", "upgrade")

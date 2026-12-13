@@ -27,7 +27,7 @@ func TestOpenSSH(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, command string }{
 		{"default", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p`},
-		{"explicit-proxy", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p gsjp`},
+		{"explicit-proxy", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p test.example.com:443`},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testOpenSSHCommand(t, tc.command) })
 	}

@@ -1,6 +1,6 @@
 {
   "mode": "auto",
-  "default_proxy": "ecsbj",
+  "default_proxy": "work",
   "direct_timeout": "150ms",
   "connect_timeout": "10s",
   "fallback_delay": "200ms",
@@ -12,23 +12,15 @@
   },
   "direct_cidrs": [],
   "proxies": {
-    "ecsbj": {
-      "url": "https://101.200.13.198:443",
+    "work": {
+      "url": "https://proxy.example.com:443",
       "require_auth": true
     },
-    "gssg": {
-      "url": "https://sg.globalstaros.com:443",
+    "backup": {
+      "url": "ferry://backup.example.com:443",
       "require_auth": true
     },
-    "gsjp": {
-      "url": "https://jp.globalstaros.com:443",
-      "require_auth": true
-    },
-    "example-ferry": {
-      "url": "ferry://proxy.example.com:443",
-      "require_auth": true
-    },
-    "example-jump": {
+    "jump": {
       "url": "ssh://user@jump.example.com:22",
       "known_hosts": "~/.ssh/known_hosts"
     }

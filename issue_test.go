@@ -13,10 +13,10 @@ func TestIssuerIsStateless(t *testing.T) {
 	isolated(t)
 	const pass = "test-only-unlock-phrase"
 	code := writeFile(t, "code", []byte(pass))
-	issuer := writeFile(t, "issuer.json", []byte(`{"default_proxy":"gsjp","previous_proxy":"ecsbj","proxies":{"office":{"url":"https://office.example","server_name":"gateway.example"}}}`))
+	issuer := writeFile(t, "issuer.json", []byte(`{"default_proxy":"beta","previous_proxy":"alpha","proxies":{"office":{"url":"https://office.example","server_name":"gateway.example"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", issuer)
 	before, _ := os.ReadFile(issuer)
-	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	t.Setenv("SSH_PROXY_SERVER", "delta")
 	t.Setenv("PROXY_AUTH", "unrelated")
 	t.Setenv("SSH_PROXY_TIMEOUT", "invalid-on-purpose")
 	var output, log bytes.Buffer

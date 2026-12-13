@@ -11,7 +11,7 @@ func TestHelp(t *testing.T) {
 	t.Setenv("SSH_PROXY_CONFIG", writeFile(t, "invalid", []byte("invalid")))
 	t.Setenv("PROXY_AUTH", "private-placeholder")
 	for _, tc := range []struct{ command, want string }{
-		{"help", "ProxyCommand ssh-ferry %h %p gsjp"}, {"help", "ProxyCommand ssh-ferry --mode proxy %h %p gsjp"}, {"-h", "ssh-ferry setup"}, {"--help", "ssh-ferry check"},
+		{"help", "ProxyCommand ssh-ferry %h %p work"}, {"help", "ProxyCommand ssh-ferry --mode proxy %h %p work"}, {"-h", "ssh-ferry setup"}, {"--help", "ssh-ferry check"},
 		{"help setup", "--from-env"}, {"setup --help", "--token-stdin"}, {"help auth", "auth set"},
 		{"auth --help", "token alice"}, {"token --help", "--from-env"}, {"help check", "--mode direct"},
 		{"check --help", "--check"}, {"help cache", "cache clear HOST"}, {"cache --help", "adaptive"},

@@ -71,6 +71,9 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 		}
 		logger.Printf("direct skipped or failed after %s (%v)", time.Since(start).Round(time.Microsecond), err)
 	}
+	if c.proxy.addr == "" {
+		return nil, "", errNoProxy
+	}
 	setup, cancel := context.WithTimeout(ctx, c.connectTimeout)
 	defer cancel()
 	logger.Printf("proxy=%s protocol=%s", c.proxy.addr, c.proxy.protocol)

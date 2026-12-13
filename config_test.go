@@ -21,6 +21,15 @@ func isolated(t testing.TB) {
 	t.Setenv("SSH_FERRY_KEY_FILE", "")
 }
 
+func exampleNodes(t testing.TB) {
+	t.Helper()
+	isolated(t)
+	path, _ := configPath("")
+	if err := writePrivate(path, []byte(`{"default_proxy":"alpha","proxies":{"alpha":{"url":"https://alpha.example.com","require_auth":true},"beta":{"url":"https://beta.example.com","require_auth":true},"delta":{"url":"https://delta.example.com","require_auth":true}}}`), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeFile(t testing.TB, name string, data []byte) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
@@ -31,8 +40,8 @@ func writeFile(t testing.TB, name string, data []byte) string {
 }
 
 func TestLegacy(t *testing.T) {
-	isolated(t)
-	for alias, addr := range map[string]string{"": "101.200.13.198:443", "ecsbj": "101.200.13.198:443", "gsjp": "jp.globalstaros.com:443", "gssg": "sg.globalstaros.com:443", "test.local:81": "test.local:81"} {
+	exampleNodes(t)
+	for alias, addr := range map[string]string{"": "alpha.example.com:443", "alpha": "alpha.example.com:443", "beta": "beta.example.com:443", "delta": "delta.example.com:443", "test.local:81": "test.local:81"} {
 		c, err := loadConfig(options{}, alias)
 		if err != nil || c.proxy.addr != addr || c.mode != "auto" || c.proxy.protocol != "https" || c.directTimeout != 150*time.Millisecond || c.delay != 200*time.Millisecond {
 			t.Errorf("alias %q: %+v %v", alias, c, err)
@@ -56,7 +65,7 @@ func TestConfig(t *testing.T) {
 	if err != nil || c.mode != "auto" || c.proxy.addr != "[::1]:443" || c.proxy.protocol != "https" || c.proxy.ServerName != "proxy.test" || c.directTimeout != 250*time.Millisecond || c.debug || len(c.cidrs) != 2 {
 		t.Fatalf("merge %+v %v", c, err)
 	}
-	c, err = loadConfig(options{}, "gsjp")
+	c, err = loadConfig(options{}, "beta.example.com:443")
 	if err != nil || c.mode != "proxy" || c.proxy.protocol != "h2" || !c.debug {
 		t.Fatalf("overrides %+v %v", c, err)
 	}
@@ -94,9 +103,9 @@ func TestValidation(t *testing.T) {
 	}
 }
 
-func TestBuiltinAuthRequiredOnlyForProxy(t *testing.T) {
-	isolated(t)
-	for _, name := range []string{"ecsbj", "gsjp", "gssg"} {
+func TestConfiguredAuthRequiredOnlyForProxy(t *testing.T) {
+	exampleNodes(t)
+	for _, name := range []string{"alpha", "beta", "delta"} {
 		c, err := loadConfig(options{}, name)
 		if err != nil || !c.proxy.RequireAuth {
 			t.Fatal(name, err)

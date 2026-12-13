@@ -13,8 +13,8 @@ import (
 )
 
 func TestEncryptedProfiles(t *testing.T) {
-	isolated(t)
-	c, err := loadConfig(options{}, "gsjp")
+	exampleNodes(t)
+	c, err := loadConfig(options{}, "beta")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestEncryptedProfiles(t *testing.T) {
 	plain := "alice:" + password
 	legacy := base64.StdEncoding.EncodeToString([]byte(plain))
 	var out, stderr bytes.Buffer
-	if err := run([]string{"auth", "set", "--user", "alice", "--password-stdin", "gsjp"}, strings.NewReader(password+"\n"), &out, &stderr); err != nil {
+	if err := run([]string{"auth", "set", "--user", "alice", "--password-stdin", "beta"}, strings.NewReader(password+"\n"), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 || strings.Contains(stderr.String(), password) {
@@ -55,7 +55,7 @@ func TestEncryptedProfiles(t *testing.T) {
 	if err != nil || header != "Basic "+legacy {
 		t.Fatal("stored credential not used", err)
 	}
-	other, _ := loadConfig(options{}, "gssg")
+	other, _ := loadConfig(options{}, "delta")
 	if _, err := other.proxy.authorization(); err == nil {
 		t.Fatal("credentials sent to another endpoint")
 	}
@@ -68,7 +68,7 @@ func TestEncryptedProfiles(t *testing.T) {
 	if err := os.Chmod(key, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "remove", "gsjp"}, nil, &out, &stderr); err != nil {
+	if err := run([]string{"auth", "remove", "beta"}, nil, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.proxy.authorization(); err == nil {
@@ -121,12 +121,12 @@ func TestAuthRejectsInvalidInput(t *testing.T) {
 // Give issuer and recipients disjoint data/config roots. No keys or local
 // profiles are copied. The simulated transfer contains a token and a code.
 func TestPortableTokens(t *testing.T) {
-	isolated(t)
+	exampleNodes(t)
 	const passphrase = "dummy transfer passphrase"
 	issuerCode := writeFile(t, "issuer-code", []byte(passphrase))
 	gen := func() string {
 		var out, stderr bytes.Buffer
-		err := run([]string{"auth", "token", "--user", "dummy", "--password-stdin", "--code-file", issuerCode, "gssg"}, strings.NewReader("unit test"), &out, &stderr)
+		err := run([]string{"auth", "token", "--user", "dummy", "--password-stdin", "--code-file", issuerCode, "delta"}, strings.NewReader("unit test"), &out, &stderr)
 		if err != nil || stderr.Len() != 0 {
 			t.Fatal(err)
 		}
@@ -136,13 +136,13 @@ func TestPortableTokens(t *testing.T) {
 	if first == second || !strings.HasPrefix(first, tokenPrefix) || strings.Contains(first, passphrase) {
 		t.Fatal("expected randomized encryption")
 	}
-	isolated(t)
+	exampleNodes(t)
 	code := writeFile(t, "recipient-code", []byte(passphrase+"\n"))
 	wrong := writeFile(t, "wrong", []byte("a different passphrase"))
 	t.Setenv("PROXY_AUTH", first)
-	c, _ := loadConfig(options{protocol: "h3"}, "gssg")
+	c, _ := loadConfig(options{protocol: "h3"}, "delta")
 	unlock := func(code string) error {
-		return run([]string{"auth", "unlock", "--code-file", code, "gssg"}, nil, io.Discard, io.Discard)
+		return run([]string{"auth", "unlock", "--code-file", code, "delta"}, nil, io.Discard, io.Discard)
 	}
 	if _, err := c.proxy.authorization(); err == nil {
 		t.Fatal("missing key accepted")
@@ -161,7 +161,7 @@ func TestPortableTokens(t *testing.T) {
 	if _, err := p.authorization(); err == nil {
 		t.Fatal("server_name not bound")
 	}
-	for _, other := range []string{"gsjp", "sg.globalstaros.com:9443"} {
+	for _, other := range []string{"beta", "delta.example.com:9443"} {
 		proxy, _ := loadConfig(options{}, other)
 		if _, err := proxy.proxy.authorization(); err == nil {
 			t.Fatal("proxy binding missing")
@@ -174,7 +174,7 @@ func TestPortableTokens(t *testing.T) {
 		t.Fatal("tampering not detected")
 	}
 	t.Setenv("PROXY_AUTH", first)
-	if err := run([]string{"auth", "lock", "gssg"}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"auth", "lock", "delta"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.proxy.authorization(); err == nil {
@@ -214,10 +214,10 @@ func TestConfigOnlyToken(t *testing.T) {
 	if err := run([]string{"--check", "--mode", "proxy", "remote.test", "22"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	writeConfig(`{"proxies":{"gsjp":{"proxy_auth":"test"}}}`)
-	c, err := loadConfig(options{}, "gsjp")
-	if err != nil || c.proxy.ProxyAuth != "test" || c.proxy.addr != "jp.globalstaros.com:443" {
-		t.Fatal("builtin override failed")
+	writeConfig(`{"proxies":{"beta":{"url":"https://beta.example.com","proxy_auth":"test"}}}`)
+	c, err := loadConfig(options{}, "beta")
+	if err != nil || c.proxy.ProxyAuth != "test" || c.proxy.addr != "beta.example.com:443" {
+		t.Fatal("configured proxy failed")
 	}
 }
 

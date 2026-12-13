@@ -12,13 +12,7 @@ import (
 	"unicode"
 )
 
-const builtinDefault = "ecsbj"
-
-var builtins = map[string]string{
-	"ecsbj": "https://101.200.13.198:443",
-	"gssg":  "https://sg.globalstaros.com:443",
-	"gsjp":  "https://jp.globalstaros.com:443",
-}
+var errNoProxy = errors.New("no proxy selected, run ssh-ferry setup NAME URL or select a saved proxy")
 
 // Reserve the command vocabulary and the number and option syntax. Old config
 // keys remain readable, including raw endpoints saved by previous versions.
@@ -41,24 +35,20 @@ func validateAlias(name string) error {
 func (f fileConfig) proxySpec(key string) proxySpec {
 	s := f.Proxies[key]
 	if s.URL == "" {
-		if url, ok := builtins[key]; ok {
-			s.URL, s.RequireAuth = url, true
-		} else {
-			s.URL = key
-		}
+		s.URL = key
 	}
 	return s
 }
 
 func (f fileConfig) names() []string {
-	names := maps.Clone(builtins)
+	names := make(map[string]bool)
 	for name := range f.Proxies {
-		names[name] = ""
+		names[name] = true
 	}
 	for _, name := range []string{f.DefaultProxy, f.PreviousProxy} {
 		if strings.Contains(name, ":") {
 			if _, err := parseEndpoint(f.proxySpec(name), ""); err == nil {
-				names[name] = ""
+				names[name] = true
 			}
 		}
 	}
@@ -88,16 +78,15 @@ func (f fileConfig) selectName(arg string, allowURL bool) (string, error) {
 	return "", errors.New("unknown proxy, run ssh-ferry list")
 }
 
-func (f fileConfig) defaultName() string { return cmp.Or(f.DefaultProxy, builtinDefault) }
 func (f fileConfig) defaultSource() string {
 	if f.DefaultProxy == "" {
-		return "builtin"
+		return "none"
 	}
 	return "config"
 }
 
 func (f *fileConfig) selectProxy(key string) {
-	old := f.defaultName()
+	old := f.DefaultProxy
 	if old != key {
 		if _, err := parseEndpoint(f.proxySpec(old), ""); err == nil {
 			f.PreviousProxy = old
@@ -117,11 +106,14 @@ func (f fileConfig) proxyChoice(explicit string) (string, string) {
 	if env := os.Getenv("SSH_PROXY_SERVER"); env != "" {
 		return env, "SSH_PROXY_SERVER"
 	}
-	return f.defaultName(), f.defaultSource()
+	return f.DefaultProxy, f.defaultSource()
 }
 
 func (f fileConfig) resolveProxy(explicit, protocol string) (key, source string, p endpoint, err error) {
 	key, source = f.proxyChoice(explicit)
+	if key == "" {
+		return key, source, endpoint{}, errNoProxy
+	}
 	spec := f.proxySpec(key)
 	global := spec.ProxyAuth == "" && f.ProxyAuth != ""
 	spec.ProxyAuth = cmp.Or(spec.ProxyAuth, f.ProxyAuth)

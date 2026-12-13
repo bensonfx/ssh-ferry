@@ -108,14 +108,17 @@ jobs:
           install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
           export PATH="$HOME/.local/bin:$PATH"
           ssh-ferry help
-          ssh-ferry setup
+          ssh-ferry setup work https://proxy.example.com:443
           ```
+
+          程序不内置代理地址，请将示例地址替换成实际地址。旧版用户请先在本机添加此前依赖的节点。
 
           在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help check` 查看测试方法，`ssh-ferry help cache` 查看加密缓存设置。已有旧凭据可用 `ssh-ferry setup --from-env` 导入当前默认节点。
           EOF
           assets=(dist/ssh-ferry-* dist/README.md dist/config.example.json dist/SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/guide.md"
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
               --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/guide.md" "${args[@]}" \

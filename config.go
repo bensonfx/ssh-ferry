@@ -189,6 +189,12 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 		return
 	}
 	c.proxyName, c.proxySource, c.proxy, err = f.resolveProxy(proxy, o.protocol)
+	if c.mode == "auto" && errors.Is(err, errNoProxy) {
+		// A fresh install may still reach eligible LAN targets without a proxy.
+		c.preconnect = false
+		c.cache.mode = "off"
+		err = nil
+	}
 	return
 }
 
@@ -216,6 +222,9 @@ func address(host, port string) (string, error) {
 }
 
 func parseEndpoint(s proxySpec, override string) (endpoint, error) {
+	if s.URL == "" {
+		return endpoint{}, errNoProxy
+	}
 	raw := s.URL
 	bare := !strings.Contains(raw, "://")
 	if bare {

@@ -20,8 +20,8 @@ func testStore(t *testing.T) *cacheStore {
 }
 
 func TestCacheLifecycle(t *testing.T) {
-	isolated(t)
-	c, err := loadConfig(options{}, "gsjp")
+	exampleNodes(t)
+	c, err := loadConfig(options{}, "beta")
 	if err != nil || c.cache.mode != "safe" {
 		t.Fatal(err)
 	}
@@ -84,8 +84,8 @@ func TestCacheLifecycle(t *testing.T) {
 }
 
 func TestCacheStorage(t *testing.T) {
-	isolated(t)
-	c, _ := loadConfig(options{}, "gsjp")
+	exampleNodes(t)
+	c, _ := loadConfig(options{}, "beta")
 	s := testStore(t)
 	now := time.Now().UnixNano()
 	for i := range 300 {
@@ -172,8 +172,8 @@ func TestCacheNetwork(t *testing.T) {
 }
 
 func TestCacheRevalidation(t *testing.T) {
-	isolated(t)
-	c, err := loadConfig(options{cache: "adaptive"}, "gsjp")
+	exampleNodes(t)
+	c, err := loadConfig(options{cache: "adaptive"}, "beta")
 	if err != nil {
 		t.Fatal(err)
 	}
