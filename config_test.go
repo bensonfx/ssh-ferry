@@ -18,7 +18,6 @@ func isolated(t testing.TB) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("SSH_FERRY_CACHE", "")
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	t.Setenv("PRXOY_AUTH", "")
 	t.Setenv("SSH_FERRY_KEY_FILE", "")
 }
 

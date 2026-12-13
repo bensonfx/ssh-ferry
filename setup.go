@@ -8,53 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"os"
-	"slices"
-	"strconv"
 	"strings"
 )
-
-func (f fileConfig) names() []string {
-	names := maps.Clone(builtins)
-	for name := range f.Proxies {
-		names[name] = ""
-	}
-	for _, name := range []string{f.DefaultProxy, f.PreviousProxy} {
-		if name != "" {
-			names[name] = ""
-		}
-	}
-	return slices.Sorted(maps.Keys(names))
-}
-
-func (f fileConfig) selectName(arg string, allowURL bool) (string, error) {
-	if arg == "-" {
-		if f.PreviousProxy == "" {
-			return "", errors.New("no previous proxy")
-		}
-		return f.PreviousProxy, nil
-	}
-	names := f.names()
-	if slices.Contains(names, arg) {
-		return arg, nil
-	}
-	if n, err := strconv.Atoi(arg); err == nil && n > 0 && n <= len(names) {
-		return names[n-1], nil
-	}
-	if allowURL && strings.Contains(arg, ":") {
-		return arg, nil
-	}
-	return "", errors.New("unknown proxy, run ssh-ferry list")
-}
-
-func (f *fileConfig) selectProxy(key string) {
-	old := cmp.Or(f.DefaultProxy, "ecsbj")
-	if old != key {
-		f.PreviousProxy = old
-	}
-	f.DefaultProxy = key
-}
 
 type proxyRow struct {
 	Number   int    `json:"number"`
@@ -62,18 +18,30 @@ type proxyRow struct {
 	URL      string `json:"url"`
 	Default  bool   `json:"default"`
 	Previous bool   `json:"previous"`
+	Active   bool   `json:"active"`
 }
 
 // Only expose public endpoint data. Credential fields never enter the
 // text or JSON representation.
 func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
 	var rows []proxyRow
+	var current, source string
+	var effective endpoint
+	var selectErr error
+	if cmp.Or(os.Getenv("SSH_PROXY_MODE"), f.Mode, "auto") == "direct" {
+		source = "direct"
+	} else {
+		current, source, effective, selectErr = f.resolveProxy("", "")
+	}
 	for i, name := range f.names() {
 		p, err := parseEndpoint(f.proxySpec(name), "")
 		if err != nil {
 			return err
 		}
-		rows = append(rows, proxyRow{i + 1, name, p.protocol + "://" + p.addr, name == cmp.Or(f.DefaultProxy, "ecsbj"), name == f.PreviousProxy})
+		if name == current {
+			p = effective
+		}
+		rows = append(rows, proxyRow{Number: i + 1, Name: name, URL: p.protocol + "://" + p.addr, Default: name == f.defaultName(), Previous: name == f.PreviousProxy, Active: name == current})
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(rows)
@@ -85,9 +53,20 @@ func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
 		} else if row.Previous {
 			mark = "-"
 		}
-		fmt.Fprintf(out, "%2d %s %-16q %s\n", row.Number, mark, row.Name, row.URL)
+		label := ""
+		if row.Active {
+			label = "  ← 当前生效"
+		}
+		fmt.Fprintf(out, "%2d %s %-16q %s%s\n", row.Number, mark, row.Name, row.URL, label)
 	}
-	fmt.Fprintln(out, "Switch with ssh-ferry NAME or NUMBER. Use ssh-ferry - to go back.")
+	if selectErr != nil {
+		fmt.Fprintf(out, "当前代理不可用（%v），请重新选择。\n", selectErr)
+	} else if current == "" {
+		fmt.Fprintln(out, "当前为 direct 模式，不使用代理。")
+	} else {
+		fmt.Fprintf(out, "当前代理 %q（%s）\n", current, source)
+	}
+	fmt.Fprintln(out, "* 默认  - 上一次    ssh-ferry 名称或编号 切换，ssh-ferry - 切回")
 	return nil
 }
 
@@ -96,31 +75,31 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	status := map[string]string{"mode": c.mode, "config": path}
+	status := map[string]string{"mode": c.mode, "config": path, "default": f.defaultName(), "previous": f.PreviousProxy, "default_source": f.defaultSource(), "cache": c.cache.mode}
 	if c.mode != "direct" {
-		status["proxy"] = cmp.Or(os.Getenv("SSH_PROXY_SERVER"), f.DefaultProxy, "ecsbj")
+		status["effective"], status["proxy"], status["source"] = c.proxyName, c.proxyName, c.proxySource
 		status["url"] = c.proxy.protocol + "://" + c.proxy.addr
+		status["credential"], status["credential_source"] = c.proxy.credentialStatus()
+		if status["credential"] == "legacy" {
+			status["upgrade"] = status["credential_source"]
+		}
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(status)
 	}
-	fmt.Fprintf(out, "Mode     %s\n", c.mode)
+	fmt.Fprintf(out, "Mode     %s\nDefault  %q (%s)\n", c.mode, status["default"], status["default_source"])
+	if f.PreviousProxy != "" {
+		fmt.Fprintf(out, "Previous %q\n", f.PreviousProxy)
+	}
 	if c.mode != "direct" {
-		fmt.Fprintf(out, "Proxy    %q  %s\n", status["proxy"], status["url"])
+		fmt.Fprintf(out, "Effective %q  %s (%s)\n", c.proxyName, status["url"], c.proxySource)
+		fmt.Fprintf(out, "Credential %s (%s)\n", status["credential"], status["credential_source"])
+		if status["upgrade"] != "" {
+			fmt.Fprintf(out, "检测到旧格式凭据（%s），运行 ssh-ferry auth upgrade 可加密保存。\n", status["upgrade"])
+		}
 	}
-	fmt.Fprintf(out, "Config   %s\n", path)
+	fmt.Fprintf(out, "Cache    %s\nConfig   %s\n", c.cache.mode, path)
 	return nil
-}
-
-func saveConfig(path string, f fileConfig) error {
-	if err := f.upgradeLegacy(); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivate(path, append(b, '\n'), true)
 }
 
 // Keep interactive setup separate from ProxyCommand. A connection must
@@ -151,7 +130,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	server := fs.String("server-name", "", "TLS certificate name / SNI")
 	identity := fs.String("identity-file", "", "SSH jump private key file")
 	hosts := fs.String("known-hosts", "", "SSH jump known_hosts file")
-	fromEnv := fs.Bool("from-env", false, "save PROXY_AUTH or PRXOY_AUTH for this proxy during setup")
+	fromEnv := fs.Bool("from-env", false, "save PROXY_AUTH for this proxy during setup")
 	pipe := fs.Bool("token-stdin", false, "read a proxy credential from stdin during setup")
 	code := fs.String("code-file", "", "read unlock passphrase from a private file during setup")
 	if err := fs.Parse(args); err != nil {
@@ -163,12 +142,8 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	if *fromEnv && *pipe || action != "setup" && (*fromEnv || *name != "" || *pipe || *code != "") {
 		return errors.New(usage)
 	}
-	path, err := configPath(cmp.Or(*cfg, os.Getenv("SSH_PROXY_CONFIG")))
+	path, f, err := managementConfig(*cfg)
 	if err != nil {
-		return err
-	}
-	var f fileConfig
-	if err := readConfig(path, &f); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if action == "list" || action == "status" {
@@ -182,12 +157,6 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	}
 	if *asJSON {
 		return errors.New(usage)
-	}
-	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return errors.New("config must be a regular file")
-	}
-	if f.Proxies == nil {
-		f.Proxies = make(map[string]proxySpec)
 	}
 	key := fs.Arg(0)
 	switch action {
@@ -210,8 +179,12 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 		if action == "setup" && fs.NArg() == 2 {
 			*name, key = key, fs.Arg(1)
 		}
+		choose := action == "setup" && key != ""
 		if action == "setup" && key == "" {
-			key = cmp.Or(f.DefaultProxy, "ecsbj")
+			key = f.defaultName()
+			if _, err := parseEndpoint(f.proxySpec(key), ""); err != nil {
+				return err
+			}
 			if !*pipe && !*fromEnv {
 				if err := f.listProxies(stderr, false); err != nil {
 					return err
@@ -221,52 +194,35 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 				if err != nil {
 					return err
 				}
-				key = cmp.Or(strings.TrimSpace(line), key)
+				if input := strings.TrimSpace(line); input != "" {
+					key = input
+					choose = true
+				}
 			}
 		}
-		if action == "setup" {
+		if choose {
 			key, err = f.selectName(key, true)
 			if err != nil {
 				return err
 			}
 		}
-		spec := f.proxySpec(key)
+		url := f.proxySpec(key).URL
 		if action == "set" {
-			if key == "" || strings.ContainsAny(key, " \t\n\r/@:") {
-				return errors.New("expected a short proxy alias")
-			}
-			spec.URL = fs.Arg(1)
+			url = fs.Arg(1)
 		} else if *name != "" {
 			key = *name
-			if existing, ok := f.Proxies[key]; ok {
-				existing.URL = spec.URL
-				spec = existing
-			}
-			if strings.ContainsAny(key, " \t\n\r/@:") {
-				return errors.New("invalid proxy alias")
+		}
+		if action == "set" || *name != "" {
+			if err := validateAlias(key); err != nil {
+				return err
 			}
 		}
-		// Do not reuse a TLS name override when the proxy address changes.
-		old, oldErr := parseEndpoint(f.proxySpec(key), "")
-		spec.ServerName = cmp.Or(*server, spec.ServerName)
-		spec.IdentityFile = cmp.Or(*identity, spec.IdentityFile)
-		spec.KnownHosts = cmp.Or(*hosts, spec.KnownHosts)
-		p, err := parseEndpoint(spec, "")
+		spec, p, err := f.editProxy(key, url, *server, *identity, *hosts)
 		if err != nil {
 			return err
 		}
-		if oldErr == nil && old.addr != p.addr {
-			spec.ServerName = *server
-			p.ServerName = *server
-		}
-		if oldErr == nil && (old.scope() != p.scope() || (old.protocol == "ssh") != (p.protocol == "ssh")) {
-			// Never carry an existing credential to a different proxy.
-			spec.ProxyAuth = ""
-			spec.IdentityFile = *identity
-			spec.KnownHosts = *hosts
-		}
 		if action == "setup" {
-			if *fromEnv && p.protocol == "ssh" {
+			if (*fromEnv || *pipe || *code != "") && p.protocol == "ssh" {
 				return errors.New("SSH jumps do not use PROXY_AUTH")
 			}
 			if p.protocol != "ssh" {
@@ -274,7 +230,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 				if *fromEnv {
 					value = []byte(environmentAuth())
 					if len(value) == 0 {
-						return errors.New("set PROXY_AUTH or PRXOY_AUTH to import")
+						return errors.New("set PROXY_AUTH to import")
 					}
 				} else {
 					value, err = readSecret(in, stderr, *pipe, "Proxy credential (hidden, Enter to keep current): ")
@@ -283,6 +239,10 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 					return err
 				}
 				defer clear(value)
+				if len(value) == 0 && legacyAuth(spec.ProxyAuth) {
+					value = []byte(spec.ProxyAuth)
+					defer clear(value)
+				}
 				if len(value) > 0 {
 					raw := string(value)
 					if strings.HasPrefix(raw, tokenPrefix) {
@@ -309,13 +269,13 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	if action == "use" || action == "switch" {
 		fmt.Fprintf(stderr, "Default proxy  %q\n", key)
 	} else {
-		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", key, path, cmp.Or(f.DefaultProxy, "ecsbj"))
+		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", key, path, f.defaultName())
 	}
 	if os.Getenv("SSH_PROXY_SERVER") != "" {
 		fmt.Fprintln(stderr, "SSH_PROXY_SERVER overrides the saved default.")
 	}
 	if environmentAuth() != "" {
-		fmt.Fprintln(stderr, "To use saved credentials, run unset PROXY_AUTH PRXOY_AUTH")
+		fmt.Fprintln(stderr, "To use saved credentials, run unset PROXY_AUTH")
 	}
 	return nil
 }

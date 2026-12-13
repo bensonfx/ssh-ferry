@@ -42,7 +42,7 @@ ssh-ferry setup
 ssh-ferry status
 ```
 
-按提示选择管理员提供的节点，粘贴凭据并输入解锁口令。输入隐藏，保存后无需手改 JSON。自建代理可用 `ssh-ferry setup work ferry://proxy.example.com:443`。已有旧环境变量可用 `ssh-ferry setup --from-env gsjp`，把 `gsjp` 换成对应节点，成功后执行 `unset PROXY_AUTH PRXOY_AUTH`。管理员参见[给其他人生成凭据](#给其他人生成凭据)。
+按提示选择管理员提供的节点，粘贴凭据并输入解锁口令。输入隐藏，保存后无需手改 JSON。自建代理可用 `ssh-ferry setup work ferry://proxy.example.com:443`。已有旧环境变量可用 `ssh-ferry setup --from-env gsjp`，把 `gsjp` 换成对应节点，成功后执行 `unset PROXY_AUTH`。管理员参见[给其他人生成凭据](#给其他人生成凭据)。
 
 ### 3. 验证连接并配置 SSH
 
@@ -85,7 +85,8 @@ Host office
 ```sh
 ssh-ferry help             # 快速开始和可复制的 SSH 配置
 ssh-ferry help setup       # 设置节点、导入旧凭据
-ssh-ferry help auth        # 生成和分发凭据
+ssh-ferry help token       # 为其他人生成凭据，不保存账号密码
+ssh-ferry help auth        # 管理本机凭据和迁移旧格式
 ssh-ferry help proxy       # 管理节点、选择协议
 ssh-ferry help check       # 连通性和故障排查
 ssh-ferry help cache       # 缓存策略、清理和密钥轮换
@@ -97,15 +98,16 @@ ssh-ferry help options     # 连接选项和默认值
 ```sh
 ssh-ferry                          # 列出节点和编号
 ssh-ferry gsjp                     # 按别名切换默认节点
+ssh-ferry proxy switch gsjp        # 完整写法
 ssh-ferry 2                        # 选择当前列表中的第 2 项
 ssh-ferry -                        # 切回上一个节点
 ssh-ferry status                   # 查看当前模式、有效代理和配置路径
 ssh-ferry check 10.20.0.8          # 强制通过当前代理建立到目标 22 端口的隧道
 ```
 
-不带参数等同于 `ssh-ferry list`。`*` 标记已保存的默认节点，`-` 标记上一次选择。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list --json` 和 `status --json` 适合脚本读取，不会输出代理凭据或发起网络连接。
+不带参数等同于 `ssh-ferry list`。首次使用固定回退到 `ecsbj`，与列表排序无关。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list --json` 和 `status --json` 适合脚本读取，不会输出代理凭据或发起网络连接。
 
-切换会影响后续未指定第三个参数的连接。已建立的 SSH 会话保持原路径。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
+`status` 中的 Default 显示保存的选择或内置回退，Effective 显示未指定第三个参数时的实际代理和来源。Credential 仅显示凭据类型和来源，不验证密码。配置中的默认节点不存在时，连接会报错，可用 `ssh-ferry list` 重新选择。切换会影响后续未指定第三个参数的连接。已建立的 SSH 会话保持原路径。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
 
 ## 选择连接方式
 
@@ -170,10 +172,12 @@ HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。加�
 
 以 `gsjp` 为例。请为每位使用者准备独立的代理账号，便于日后单独停用。下列命令只在本地处理已有账号，不会在代理端创建账号。
 
-1. 管理员运行 `ssh-ferry token alice gsjp`。按提示输入代理密码，再输入并确认一条独立的解锁口令。输入均不回显。若已有旧的 `PROXY_AUTH`，也可以使用 `ssh-ferry token --from-env gsjp`。
+1. 管理员运行 `ssh-ferry token --proxy gsjp`。按提示输入代理用户名、密码，再输入并确认一条独立的解锁口令。输入均不回显。若已有旧的 `PROXY_AUTH`，也可以使用 `ssh-ferry token --from-env gsjp`。
 2. 将输出的 `sf1:…` 密文和节点名交给使用者。通过另一条可信渠道告知解锁口令。请使用密码管理器生成独立的随机口令，至少 12 个字符。
 3. 使用者执行 `ssh-ferry setup gsjp`，粘贴密文，再输入解锁口令。两次输入都隐藏。验证成功后自动保存默认节点、密文和本机解锁记录。无需导出环境变量或手工修改 JSON。
 4. 使用者在 OpenSSH 中配置 `ProxyCommand ssh-ferry %h %p`。如果已有第三个代理参数，它会覆盖本地默认节点。
+
+生成命令只在本地计算并将一行密文写入标准输出，不连接代理、不保存用户名、密码或解锁密钥，也不改变管理员的默认节点。直接运行 `ssh-ferry token` 会使用当前生效的代理。兼容 `ssh-ferry token alice gsjp`，这种写法会在命令历史中留下用户名。为自己保存账号请用 `auth set`。接收方用 `setup` 配置后，由接收方机器保存密文和解锁记录。
 
 使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。比如管理员运行 `ssh-ferry token alice proxy.example.com:443`，接收方运行 `ssh-ferry setup office ferry://proxy.example.com:443`。协议可以在同一节点的 HTTPS、H2 和 H3 之间切换。
 
@@ -192,8 +196,8 @@ ssh-ferry backup
 ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 ```
 
-- `setup` 会列出可用节点，直接回车选择当前默认项。也可以输入编号、别名、`HOST:PORT` 或 URL。已有凭据时回车可保留。粘贴旧 Base64 凭据会先在本机加密再保存。
-- `add NAME URL` 新增或更新节点，保留当前默认选择。`setup NAME URL` 同时设置凭据并选为默认。旧写法 `proxy set`、`proxy use`、`proxy list`、`setup --name` 和 `auth token --user` 仍然可用。
+- `setup` 会列出可用节点，直接回车选择保存的默认项（未配置时为 `ecsbj`）。临时的 `SSH_PROXY_SERVER` 不会替换这个保存目标。也可以输入编号、别名、`HOST:PORT` 或 URL。已有凭据时回车可保留。粘贴旧 Base64 凭据会先在本机加密再保存。
+- `add NAME URL` 新增或更新节点，保留当前默认选择。新别名只允许字母、数字、点、下划线和短横线，不能用纯数字、命令名或以短横线开头。`setup NAME URL` 同时设置凭据并选为默认。旧写法 `proxy set`、`proxy use`、`proxy list`、`setup --name` 和 `auth token --user` 仍然可用。
 - TLS 使用系统信任库。显式设置 `SSL_CERT_FILE` 时会使用该 PEM 文件中的 CA。通过 IP 访问使用域名证书的代理时，双方可先执行 `ssh-ferry proxy set --server-name proxy.example.com office https://192.0.2.10:443`，再用 `office` 生成或导入凭据。证书必须匹配，程序没有关闭校验的选项。
 - SSH 跳板使用 `SSH_AUTH_SOCK`，或通过 `--identity-file` 指定未加密私钥。加密私钥请先加入 SSH Agent。跳板主机密钥默认从 `~/.ssh/known_hosts` 验证，可通过 `--known-hosts` 覆盖。目标主机继续由 OpenSSH 验证。
 
@@ -202,14 +206,16 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 | 用途 | 命令 |
 | --- | --- |
 | 只给自己保存账号密码 | `ssh-ferry auth set --user alice gsjp` |
-| 迁移当前环境中的旧值 | `ssh-ferry auth import gsjp`，成功后 `unset PROXY_AUTH PRXOY_AUTH` |
+| 迁移当前环境中的旧值 | `ssh-ferry auth import gsjp`，成功后 `unset PROXY_AUTH` |
 | 查看或删除本机独立保存的账号 | `ssh-ferry auth list`，`ssh-ferry auth remove gsjp` |
 | 清除当前密文的本机解锁记录 | `ssh-ferry auth lock gsjp` |
 | 重新解锁或首次使用环境中的 `sf1:` 密文 | `ssh-ferry auth unlock gsjp` |
 
-使用 `ssh-ferry setup --from-env gsjp` 可将当前环境中的旧 Base64 直接转成本机密文并保存到指定节点，成功后在当前 shell 执行 `unset PROXY_AUTH PRXOY_AUTH`。普通连接不会修改配置或环境变量。通过 CLI 保存配置时，会自动加密配置内已有的旧 Base64，失败时保留原文件。全局值保持原来的全局作用范围，推荐按节点保存。本机密文依赖本机主密钥，分发给他人请使用 `token`。
+**升级旧凭据并保留当前默认节点**　先用 `ssh-ferry status` 检查来源，再运行 `ssh-ferry auth upgrade`。没有环境凭据时只升级配置里的旧 Base64。存在旧环境凭据时会同时绑定到当前生效的代理，可用 `ssh-ferry auth upgrade gsjp` 明确指定目标。不同的已有节点凭据不会被覆盖。成功后再执行 `unset PROXY_AUTH`，并移除 shell 启动文件里对应的旧设置。若之前多个节点共用环境凭据，需要分别为可信节点导入。此操作不会修改父 shell 或改变默认节点。
 
-认证优先级从高到低为 `PROXY_AUTH`、兼容拼法 `PRXOY_AUTH`、节点 `proxy_auth`、全局 `proxy_auth`、独立保存的本地凭据。旧的 `base64(username:password)` 仍然可用。Base64 本身可直接解码，且全局旧值会发往所选代理。使用 `setup` 时建议清除旧环境变量，按节点保存。环境变量中的 `sf1:` 可以通过 `auth unlock` 首次解锁，后续命令不再询问。
+使用 `ssh-ferry setup --from-env gsjp` 可将当前环境中的旧 Base64 直接转成本机密文并保存到指定节点，同时选为默认节点，成功后在当前 shell 执行 `unset PROXY_AUTH`。普通连接不会修改配置或环境变量。切换或添加节点不会迁移无关凭据。`setup` 仅加密当前节点的旧值。要批量升级请使用 `auth upgrade`，失败时保留原配置。全局值保持原来的全局作用范围，推荐按节点保存。本机密文依赖本机主密钥，分发给他人请使用 `token`。
+
+认证优先级从高到低为 `PROXY_AUTH`、节点 `proxy_auth`、全局 `proxy_auth`、独立保存的本地凭据。旧的 `base64(username:password)` 仍然可用。Base64 本身可直接解码，且全局旧值会发往所选代理。使用 `setup` 时建议清除旧环境变量，按节点保存。环境变量中的 `sf1:` 可以通过 `auth unlock` 首次解锁，后续命令不再询问。
 
 `setup` 将密文保存在 `~/.config/ssh-ferry/config.json`。`auth set/import` 单独写入同一配置目录中的 `credentials/*.enc`。本地密钥与解锁记录位于 `~/.local/share/ssh-ferry/`，密钥文件和新配置均为 `0600`。`XDG_CONFIG_HOME` 和 `XDG_DATA_HOME` 可更改对应根目录。`SSH_FERRY_KEY_FILE` 可指定本机密钥文件，解锁记录随其目录存放。避免将密钥和密文一起同步。已有旧版配置目录时会兼容读取其中的 `ssh-proxy-wrapper/config.json`。
 

@@ -154,3 +154,51 @@ func TestLegacyHostNames(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectionSources(t *testing.T) {
+	isolated(t)
+	cli := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(args, nil, &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	cli("add", "aaa", "https://example.org")
+	if !strings.Contains(cli("status"), `"ecsbj" (builtin)`) {
+		t.Fatal("sort changed default")
+	}
+	cli("gsjp")
+	if !strings.Contains(cli("status"), `"gsjp" (config)`) {
+		t.Fatal("exact name did not select gsjp")
+	}
+	before := cli("status", "--json")
+	for _, name := range []string{"gs", "gsj", "gss", "GSJP", "gs*", "^gsjp$"} {
+		for _, args := range [][]string{{name}, {"proxy", "switch", name}} {
+			if err := run(args, nil, io.Discard, io.Discard); err == nil {
+				t.Fatalf("accepted non-exact selection %q", args)
+			}
+			if cli("status", "--json") != before {
+				t.Fatalf("selection or history changed after %q", args)
+			}
+		}
+	}
+	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	var rows []proxyRow
+	if json.Unmarshal([]byte(cli("list", "--json")), &rows) != nil || !rows[2].Default || !rows[3].Active || !rows[1].Previous {
+		t.Fatal(rows)
+	}
+	c, err := loadConfig(options{}, "aaa")
+	if err != nil || c.proxy.addr != "example.org:443" {
+		t.Fatal("argument precedence")
+	}
+	cli("-")
+	if !strings.Contains(cli("status"), `"gssg"`) {
+		t.Fatal("override")
+	}
+	t.Setenv("SSH_PROXY_SERVER", "")
+	if !strings.Contains(cli("status"), `"ecsbj" (config)`) {
+		t.Fatal("history")
+	}
+}

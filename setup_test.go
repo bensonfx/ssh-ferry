@@ -97,7 +97,7 @@ func TestSetupLegacy(t *testing.T) {
 	}
 }
 
-func TestUpgradeOnSave(t *testing.T) {
+func TestUpgradeOnlyOnRequest(t *testing.T) {
 	isolated(t)
 	raw := base64.StdEncoding.EncodeToString([]byte(testAuth + "\n"))
 	path := writeFile(t, "config.json", []byte(`{"proxy_auth":"`+raw+`","proxies":{"gsjp":{"proxy_auth":"`+raw+`"}}}`))
@@ -106,6 +106,13 @@ func TestUpgradeOnSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
+	if bytes.Count(data, []byte(raw)) != 2 {
+		t.Fatal("switch migrated credentials")
+	}
+	if err := run([]string{"auth", "upgrade"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(path)
 	if bytes.Contains(data, []byte(raw)) || bytes.Count(data, []byte(localPrefix)) != 2 {
 		t.Fatal("legacy value persisted")
 	}
@@ -119,7 +126,7 @@ func TestUpgradeOnSave(t *testing.T) {
 			t.Fatal("upgrade failed", err)
 		}
 	}
-	t.Setenv("PRXOY_AUTH", raw)
+	t.Setenv("PROXY_AUTH", raw)
 	if err := run([]string{"setup", "--from-env", "gssg"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -134,5 +141,65 @@ func TestUpgradeOnSave(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if !bytes.Equal(data, after) {
 		t.Fatal("overwrote config")
+	}
+}
+
+func TestUpgradeKeepsSelection(t *testing.T) {
+	isolated(t)
+	var log bytes.Buffer
+	cli := func(args ...string) {
+		t.Helper()
+		if err := run(args, nil, &log, &log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cli("gsjp")
+	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	raw := base64.StdEncoding.EncodeToString([]byte(testAuth + "\n"))
+	t.Setenv("PROXY_AUTH", raw)
+	cli("status")
+	if !strings.Contains(log.String(), "auth upgrade") {
+		t.Fatal("no upgrade guidance")
+	}
+	log.Reset()
+	cli("auth", "upgrade")
+	if !strings.HasSuffix(strings.TrimSpace(log.String()), "unset PROXY_AUTH") {
+		t.Fatal("unexpected cleanup instruction")
+	}
+	path, _ := configPath("")
+	data, _ := os.ReadFile(path)
+	var f fileConfig
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "gsjp" || f.PreviousProxy != "ecsbj" || !strings.HasPrefix(f.Proxies["gssg"].ProxyAuth, localPrefix) {
+		t.Fatal("wrong selection", err)
+	}
+	cli("auth", "upgrade")
+	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte("different:secret")))
+	if err := run([]string{"auth", "upgrade"}, nil, &log, &log); err == nil {
+		t.Fatal("replaced secret")
+	}
+	after, _ := os.ReadFile(path)
+	if !bytes.Equal(data, after) || bytes.Contains(after, []byte(raw)) || strings.Contains(log.String(), raw) || strings.Contains(log.String(), testAuth) {
+		t.Fatal("unexpected writes or leak")
+	}
+	t.Setenv("PROXY_AUTH", "")
+	c, err := loadConfig(options{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header, err := c.proxy.authorization(); err != nil || header != "Basic "+base64.StdEncoding.EncodeToString([]byte(testAuth)) {
+		t.Fatal("invalid migrated credential")
+	}
+}
+
+func TestUpgradeConfigOnly(t *testing.T) {
+	isolated(t)
+	raw := base64.StdEncoding.EncodeToString([]byte(testAuth))
+	path := writeFile(t, "old.json", []byte(`{"proxy_auth":"`+raw+`"}`))
+	if err := run([]string{"auth", "upgrade", "--config", path}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if bytes.Contains(data, []byte(raw)) || !bytes.Contains(data, []byte(globalPrefix)) {
+		t.Fatal("legacy global")
 	}
 }

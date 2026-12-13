@@ -83,25 +83,21 @@ func TestImportAndConnect(t *testing.T) {
 	isolated(t)
 	p := startProxy(t, "remote.test:22", true, 200)
 	raw := os.Getenv("PROXY_AUTH")
-	for _, name := range []string{"PROXY_AUTH", "PRXOY_AUTH"} {
-		t.Setenv("PROXY_AUTH", "")
-		t.Setenv(name, raw)
-		c, _ := loadConfig(options{}, p.addr)
-		if h, err := c.proxy.authorization(); err != nil || h != "Basic "+raw {
-			t.Fatal("legacy authentication", err)
-		}
-		if err := run([]string{"auth", "import", p.addr}, nil, io.Discard, io.Discard); err != nil {
+	c, _ := loadConfig(options{}, p.addr)
+	if h, err := c.proxy.authorization(); err != nil || h != "Basic "+raw {
+		t.Fatal("legacy authentication", err)
+	}
+	if err := run([]string{"auth", "import", p.addr}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROXY_AUTH", "")
+	for _, proto := range []string{"https", "h2", "h3"} {
+		var log bytes.Buffer
+		if err := run([]string{"--mode", "proxy", "--check", "--debug", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, &log); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv(name, "")
-		for _, proto := range []string{"https", "h2", "h3"} {
-			var log bytes.Buffer
-			if err := run([]string{"--mode", "proxy", "--check", "--debug", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, &log); err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(log.String(), testAuth) || strings.Contains(log.String(), raw) || strings.Contains(log.String(), tokenPrefix) {
-				t.Fatal("leaked auth")
-			}
+		if strings.Contains(log.String(), testAuth) || strings.Contains(log.String(), raw) || strings.Contains(log.String(), tokenPrefix) {
+			t.Fatal("leaked auth")
 		}
 	}
 }
@@ -143,7 +139,7 @@ func TestPortableTokens(t *testing.T) {
 	isolated(t)
 	code := writeFile(t, "recipient-code", []byte(passphrase+"\n"))
 	wrong := writeFile(t, "wrong", []byte("a different passphrase"))
-	t.Setenv("PRXOY_AUTH", first)
+	t.Setenv("PROXY_AUTH", first)
 	c, _ := loadConfig(options{protocol: "h3"}, "gssg")
 	unlock := func(code string) error {
 		return run([]string{"auth", "unlock", "--code-file", code, "gssg"}, nil, io.Discard, io.Discard)

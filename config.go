@@ -57,6 +57,7 @@ type endpoint struct {
 }
 
 type config struct {
+	proxyName, proxySource               string
 	cache                                cachePolicy
 	mode                                 string
 	proxy                                endpoint
@@ -187,31 +188,8 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 	if c.mode == "direct" {
 		return
 	}
-	key := cmp.Or(proxy, os.Getenv("SSH_PROXY_SERVER"), f.DefaultProxy, "ecsbj")
-	spec := f.proxySpec(key)
-	global := spec.ProxyAuth == "" && f.ProxyAuth != ""
-	spec.ProxyAuth = cmp.Or(spec.ProxyAuth, f.ProxyAuth)
-	c.proxy, err = parseEndpoint(spec, cmp.Or(o.protocol, os.Getenv("SSH_PROXY_PROTOCOL")))
-	c.proxy.globalAuth = global
+	c.proxyName, c.proxySource, c.proxy, err = f.resolveProxy(proxy, o.protocol)
 	return
-}
-
-var builtins = map[string]string{
-	"ecsbj": "https://101.200.13.198:443",
-	"gssg":  "https://sg.globalstaros.com:443",
-	"gsjp":  "https://jp.globalstaros.com:443",
-}
-
-func (f fileConfig) proxySpec(key string) proxySpec {
-	s := f.Proxies[key]
-	if s.URL == "" {
-		if url, ok := builtins[key]; ok {
-			s.URL, s.RequireAuth = url, true
-		} else {
-			s.URL = key
-		}
-	}
-	return s
 }
 
 func address(host, port string) (string, error) {
@@ -279,4 +257,32 @@ func parseEndpoint(s proxySpec, override string) (endpoint, error) {
 		return endpoint{}, err
 	}
 	return endpoint{proxySpec: s, protocol: proto, addr: addr, user: u.User.Username()}, nil
+}
+
+func managementConfig(explicit string) (string, fileConfig, error) {
+	var f fileConfig
+	path, err := configPath(cmp.Or(explicit, os.Getenv("SSH_PROXY_CONFIG")))
+	if err != nil {
+		return "", f, err
+	}
+	if err = readConfig(path, &f); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", f, err
+	}
+	if f.Proxies == nil {
+		f.Proxies = make(map[string]proxySpec)
+	}
+	return path, f, nil
+}
+
+func saveConfig(path string, f fileConfig) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return errors.New("config must be a regular file")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivate(path, append(b, '\n'), true)
 }

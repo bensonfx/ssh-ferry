@@ -29,9 +29,10 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   ssh-ferry list                    列出节点和编号，不带参数也可查看
   ssh-ferry status                  查看当前模式、代理和配置文件路径
   ssh-ferry gsjp                    切换节点，也可用编号或 - 切回上一个
-  ssh-ferry setup --from-env gsjp   导入旧 PROXY_AUTH 并加密保存
+  ssh-ferry auth upgrade            升级旧 Base64，保留默认节点
+  ssh-ferry setup --from-env gsjp   导入旧 PROXY_AUTH 并选中 gsjp
   ssh-ferry add work ferry://proxy.example.com:443   添加自建节点
-  ssh-ferry token alice gsjp        为已有代理账号生成可分发凭据
+  ssh-ferry token --proxy gsjp      隐藏输入账号密码，仅生成可分发密文
   ssh-ferry check 10.20.0.8         强制测试代理隧道，默认端口 22
   ssh-ferry cache                   查看加密选路缓存统计
   ssh-ferry version                 显示版本和平台
@@ -42,16 +43,17 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   --cache safe|adaptive|off         默认 safe，可用 --no-cache 临时绕过
   --debug                           在 stderr 显示路径和耗时，不影响 SSH 数据
 
-更多用法  ssh-ferry help setup    其他主题有 auth、proxy、check、cache、options`
+更多用法  ssh-ferry help setup    其他主题有 token、auth、proxy、check、cache、options`
 
 const setupHelp = `ssh-ferry setup [选项] [节点名] [代理地址]
   ssh-ferry setup                           交互选择节点
   ssh-ferry setup gsjp                      粘贴 sf1 密文并输入解锁口令
   ssh-ferry setup work ferry://proxy.example.com:443
-  ssh-ferry setup --from-env gsjp           从 PROXY_AUTH 或 PRXOY_AUTH 导入
+  ssh-ferry setup --from-env gsjp           从 PROXY_AUTH 导入
 
+不指定节点时默认编辑保存的节点，SSH_PROXY_SERVER 仅临时覆盖连接。
 输入隐藏，直接回车保留已有凭据。保存后选为默认节点。旧 Base64 自动加密。
-环境变量优先于配置，导入成功后执行 unset PROXY_AUTH PRXOY_AUTH。
+环境变量优先于配置，导入成功后执行 unset PROXY_AUTH。
 自动化可用 --token-stdin 和 --code-file FILE（0600），不要把密码放在命令行。
 用 --config FILE 指定配置文件，--server-name NAME 指定 TLS 验证名。
 用 ssh-ferry status 确认当前代理和配置路径。`
@@ -59,7 +61,12 @@ const setupHelp = `ssh-ferry setup [选项] [节点名] [代理地址]
 const proxyHelp = `ssh-ferry list [--json]       列出节点，* 为默认，- 为上一次选择
 ssh-ferry status [--json]     查看生效配置
 ssh-ferry add NAME URL        添加或更新节点，保留原默认选择
-ssh-ferry NAME | NUMBER | -   按名称、编号切换或返回上一节点
+ssh-ferry NAME | NUMBER | -   按完整名称或编号切换或返回上一节点
+
+别名须精确匹配，不能使用纯数字、命令名或以 - 开头。
+首次使用默认 ecsbj，与列表顺序无关。切换只修改保存的默认节点。
+生效顺序为第三个参数、SSH_PROXY_SERVER、已保存的默认节点、ecsbj。
+ssh-ferry status 显示当前代理和选择来源。
 
   ssh-ferry add work ferry://proxy.example.com:443
   ssh-ferry work
@@ -73,6 +80,7 @@ ferry:// 在 HTTP/3 与 TLS（HTTP/2 或 HTTP/1.1）之间协商，只发送一�
 
 const authHelp = `ssh-ferry auth 代理凭据管理
   ssh-ferry auth set --user alice gsjp   隐藏输入密码，本机加密保存
+  ssh-ferry auth upgrade [节点]          升级配置和旧环境凭据，不改变默认节点
   ssh-ferry auth import gsjp             将环境变量导入独立的本机凭据文件
   ssh-ferry auth list                    查看独立凭据对应的节点
   ssh-ferry auth remove gsjp             删除该节点的独立凭据
@@ -87,7 +95,7 @@ const authHelp = `ssh-ferry auth 代理凭据管理
 自动化可使用 --password-stdin 和 --code-file FILE（0600）。
 请分开传递密文和口令。程序不会在服务端创建账号。
 环境变量优先于配置，配置优先于独立凭据。导入成功后可执行
-unset PROXY_AUTH PRXOY_AUTH。要把旧值写进配置，用 ssh-ferry setup --from-env gsjp。`
+unset PROXY_AUTH。要把旧值写进配置，用 ssh-ferry setup --from-env gsjp。`
 
 const checkHelp = `ssh-ferry check [选项] HOST [PORT [代理]]   强制测试代理，默认端口 22
 ssh-ferry --check [选项] HOST PORT [代理]  遵循当前选路策略
@@ -125,7 +133,9 @@ func showHelp(out io.Writer, topic string) error {
 		text = setupHelp
 	case "proxy", "list", "status", "add":
 		text = proxyHelp
-	case "auth", "token":
+	case "token":
+		text = tokenHelp
+	case "auth":
 		text = authHelp
 	case "check":
 		text = checkHelp
@@ -137,3 +147,14 @@ func showHelp(out io.Writer, topic string) error {
 	_, err := fmt.Fprintln(out, text)
 	return err
 }
+
+const tokenHelp = `ssh-ferry token  为已有代理账号生成可交付的 sf1 密文
+  ssh-ferry token                  使用生效节点，隐藏输入用户名、密码和解锁口令
+  ssh-ferry token --proxy gsjp     指定节点，用户名不进入命令历史
+  ssh-ferry token alice gsjp       在命令行指定用户名
+  ssh-ferry token --from-env gsjp  从已有 PROXY_AUTH 生成
+
+仅输出密文，不连接代理、不保存账号密码或本机密钥、不切换默认节点。
+自动化可用 --password-stdin 和 --code-file FILE（0600）。
+把节点名和密文交给接收者，另行传递解锁口令。接收者执行 ssh-ferry setup gsjp。
+接收者可以还原原密码，请给每位使用者分配独立账号。`

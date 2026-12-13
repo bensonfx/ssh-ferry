@@ -171,7 +171,7 @@ func decodeCredential(scope, raw string) ([]byte, error) {
 }
 
 func environmentAuth() string {
-	return cmp.Or(os.Getenv("PROXY_AUTH"), os.Getenv("PRXOY_AUTH"))
+	return os.Getenv("PROXY_AUTH")
 }
 
 func loadProfile(path string) (credential, error) {
@@ -248,17 +248,19 @@ func readSecret(in io.Reader, stderr io.Writer, fromPipe bool, prompt string) ([
 }
 
 func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry auth {token|unlock|lock|set|import|list|remove} [--code-file FILE] [--config FILE] [--user USER] [--password-stdin] [PROXY]\n       ssh-ferry token USER [PROXY]"
+	const usage = "Usage: ssh-ferry auth {token|unlock|lock|set|upgrade|import|list|remove} [--code-file FILE] [--config FILE] [--user USER] [--password-stdin] [PROXY]\n       ssh-ferry token USER [PROXY]"
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(stderr, usage)
 		return nil
 	}
 	action := args[0]
+	if action == "token" {
+		return issueToken(args[1:], in, out, stderr)
+	}
 	fs := flag.NewFlagSet("auth "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	codeFile := fs.String("code-file", "", "read unlock passphrase from a private file")
-	fromEnv := fs.Bool("from-env", false, "use existing PROXY_AUTH as the source for auth token")
 	user := fs.String("user", "", "proxy username")
 	pipe := fs.Bool("password-stdin", false, "read one password from stdin instead of a terminal")
 	configFile := fs.String("config", "", "path to config.json")
@@ -269,9 +271,6 @@ func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
 		return err
 	}
 	pos := fs.Args()
-	if action == "token" && !*fromEnv && *user == "" && len(pos) > 0 {
-		*user, pos = pos[0], pos[1:]
-	}
 	if len(pos) > 1 {
 		return errors.New(usage)
 	}
@@ -279,8 +278,15 @@ func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
 	if len(pos) == 1 {
 		proxy = pos[0]
 	}
-	if (*fromEnv && (action != "token" || *pipe || *user != "")) || (*codeFile != "" && action != "token" && action != "unlock") {
+	if *codeFile != "" && action != "unlock" || (*pipe || *user != "") && action != "set" {
 		return errors.New(usage)
+	}
+	if action == "upgrade" {
+		path, f, err := managementConfig(*configFile)
+		if err != nil {
+			return err
+		}
+		return upgradeConfig(path, f, proxy, stderr)
 	}
 	if action == "list" {
 		if len(pos) != 0 {
@@ -329,45 +335,24 @@ func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
 	switch {
 	case action == "remove":
 		return os.Remove(path)
-	case action == "import" || *fromEnv:
+	case action == "import":
 		raw := environmentAuth()
 		if raw == "" {
-			return errors.New("set PROXY_AUTH or PRXOY_AUTH to import")
+			return errors.New("set PROXY_AUTH to import")
 		}
 		plain, err = decodeCredential(scope, raw)
 		if err != nil {
 			return err
 		}
-	case action == "set" || action == "token":
-		if *user == "" || strings.ContainsAny(*user, ":\r\n") {
-			return errors.New("provide --user with a valid proxy username")
-		}
-		pw, err := readSecret(in, stderr, *pipe, "Proxy password: ")
+	case action == "set":
+		plain, err = readAccount([]byte(*user), in, stderr, *pipe)
 		if err != nil {
 			return err
 		}
-		defer clear(pw)
-		if len(pw) == 0 || bytes.ContainsAny(pw, "\r\n") {
-			return errors.New("expected one non-empty password")
-		}
-		plain = append([]byte(*user+":"), pw...)
 	default:
 		return errors.New(usage)
 	}
 	defer clear(plain)
-	if action == "token" {
-		code, err := unlockCode(*codeFile, in, stderr, true)
-		if err != nil {
-			return err
-		}
-		defer clear(code)
-		token, err := makeToken(scope, plain, code)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(out, token)
-		return err
-	}
 	token, err := sealLocal(scope, plain)
 	if err != nil {
 		return err
@@ -427,4 +412,116 @@ func (f *fileConfig) upgradeLegacy() error {
 		f.Proxies[name] = spec
 	}
 	return nil
+}
+
+// Upgrade an existing config in place, or bind the environment credential to
+// one endpoint. Do not select a different default or replace a different secret.
+func upgradeConfig(path string, f fileConfig, key string, out io.Writer) error {
+	needsSave := legacyAuth(f.ProxyAuth)
+	for _, node := range f.Proxies {
+		needsSave = needsSave || legacyAuth(node.ProxyAuth)
+	}
+	raw := environmentAuth()
+	if !legacyAuth(raw) {
+		if !needsSave {
+			fmt.Fprintln(out, "没有需要升级的 Base64 凭据。")
+			return nil
+		}
+		if err := saveUpgradedConfig(path, f); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "已升级配置中的旧凭据。")
+		return nil
+	}
+	var err error
+	if key != "" {
+		key, err = f.selectName(key, true)
+		if err != nil {
+			return err
+		}
+	} else {
+		key, _ = f.proxyChoice("")
+	}
+	spec := f.proxySpec(key)
+	p, err := parseEndpoint(spec, "")
+	if err != nil {
+		return err
+	}
+	if p.protocol == "ssh" {
+		return errors.New("SSH jumps do not use PROXY_AUTH")
+	}
+	plain, err := decodeCredential(p.scope(), raw)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	if spec.ProxyAuth != "" {
+		saved, e := decodeCredential(p.scope(), spec.ProxyAuth)
+		defer clear(saved)
+		if e != nil || !bytes.Equal(saved, plain) {
+			return errors.New("different credential already saved, use setup --from-env to replace it explicitly")
+		}
+	} else {
+		spec.ProxyAuth = raw
+		f.Proxies[key] = spec
+		needsSave = true
+	}
+	if needsSave {
+		if err := saveUpgradedConfig(path, f); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(out, "已为 %q 加密保存环境凭据。可执行 unset PROXY_AUTH\n", key)
+	return nil
+}
+
+func saveUpgradedConfig(path string, f fileConfig) error {
+	if err := f.upgradeLegacy(); err != nil {
+		return err
+	}
+	return saveConfig(path, f)
+}
+
+func (p endpoint) credentialStatus() (string, string) {
+	if p.protocol == "ssh" {
+		return "ssh", "jump"
+	}
+	raw, source := environmentAuth(), "environment"
+	if raw == "" {
+		raw, source = p.ProxyAuth, "config"
+	}
+	if raw != "" {
+		if legacyAuth(raw) {
+			return "legacy", source
+		}
+		return "encrypted", source
+	}
+	path, err := profilePath(p.scope())
+	if err == nil {
+		if _, err = os.Stat(path); err == nil {
+			return "encrypted", "profile"
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "unknown", "profile"
+	}
+	return "none", "none"
+}
+
+func readAccount(user []byte, in io.Reader, stderr io.Writer, pipe bool) ([]byte, error) {
+	if len(user) == 0 || bytes.ContainsAny(user, ":\r\n") {
+		return nil, errors.New("expected a valid proxy username")
+	}
+	pw, err := readSecret(in, stderr, pipe, "Proxy password: ")
+	defer clear(pw)
+	if err != nil {
+		return nil, err
+	}
+	if len(pw) == 0 || bytes.ContainsAny(pw, "\r\n") {
+		return nil, errors.New("expected one non-empty password")
+	}
+	plain := make([]byte, 0, len(user)+1+len(pw))
+	plain = append(plain, user...)
+	plain = append(plain, ':')
+	return append(plain, pw...), nil
 }
