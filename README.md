@@ -1,0 +1,174 @@
+# ssh-ferry
+
+给 OpenSSH 用的单文件 `ProxyCommand`。自动模式优先直连可达的内网目标，必要时经 HTTPS、HTTP/2、HTTP/3 或 SSH 跳板转发。OpenSSH 继续负责目标服务器的主机密钥校验、登录和会话管理。
+
+## 快速开始
+
+在 Debian、Ubuntu 上选择 `linux`，在 macOS 上选择 `darwin`。`arm64` 对应 Apple Silicon 和 ARM64 Linux，`amd64` 对应 Intel Mac 和 x86-64 Linux。下载后用同一版本的 `SHA256SUMS` 校验所选文件，并赋予执行权限。运行时使用系统提供的信任库，无需 Go、Python、socat、proxytunnel 或 OpenSSL 命令。
+
+也可以在源码目录使用 Go 1.26 或更新版本编译。`make` 只写入当前目录，会创建 `ssh-ferry` 和旧名称兼容链接 `ssh-proxy-wrapper`。
+
+```sh
+make
+./ssh-ferry --version
+mkdir -p "$HOME/.local/bin"
+install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+```
+
+收到代理凭据后，运行 `ssh-ferry setup`，按提示选择节点并粘贴凭据。程序会隐藏敏感输入并保存设置。如果你负责给别人生成凭据，参见[给其他人生成凭据](#给其他人生成凭据)。
+
+先针对一台主机试用。下面的示例假设 `ssh-ferry` 在 PATH 中。若从图形客户端启动 SSH，建议在 `ProxyCommand` 中使用绝对路径。
+
+```sshconfig
+Host office
+    HostName 10.20.0.8
+    ProxyCommand ssh-ferry %h %p
+```
+
+原有 `ssh-proxy-wrapper %h %p [别名或代理地址]` 参数可以直接沿用。安装新命令不会自动替换旧脚本。可以先用 `ssh -o 'ProxyCommand=ssh-ferry %h %p gsjp' office` 做单次验证。
+
+## 常用命令
+
+```sh
+ssh-ferry                          # 列出节点和编号
+ssh-ferry gsjp                     # 按别名切换默认节点
+ssh-ferry 2                        # 选择当前列表中的第 2 项
+ssh-ferry -                        # 切回上一个节点
+ssh-ferry status                   # 查看当前模式、有效代理和配置路径
+ssh-ferry check 10.20.0.8          # 强制通过当前代理建立到目标 22 端口的隧道
+```
+
+不带参数等同于 `ssh-ferry list`。`*` 标记已保存的默认节点，`-` 标记上一次选择。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list --json` 和 `status --json` 适合脚本读取，不会输出代理凭据或发起网络连接。
+
+切换会影响后续未指定第三个参数的连接。已建立的 SSH 会话保持原路径。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
+
+## 选择连接方式
+
+```text
+ssh-ferry [选项] HOST PORT [中转别名 | HOST:PORT | URL]
+```
+
+| 模式 | 行为 |
+| --- | --- |
+| `--mode auto` | 默认。解析目标，只直连 RFC 1918、IPv6 ULA、回环或额外允许的网段。公网、解析失败或内网建连失败时使用中转。 |
+| `--mode direct` | 强制直连，不使用中转。 |
+| `--mode proxy` | 强制中转，原样传递目标主机名，跳过本地目标解析。 |
+
+自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 800 ms 预算内。候选地址交错尝试，首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+
+TCP 成功只能说明端口可达。不同网络可能复用相同的内网地址，请保留 OpenSSH 主机密钥校验。已开始转发的会话不会自动重连或换路。
+
+| 中转参数 | 传输 |
+| --- | --- |
+| 省略、`ecsbj`、`gssg`、`gsjp` | 沿用原脚本的节点。默认 `ecsbj`。内置节点都使用 HTTPS 并要求认证。 |
+| `proxy.example.com:443` 或 `https://proxy.example.com` | TLS 上的 HTTP/1.1 CONNECT |
+| `h2://proxy.example.com` | 要求 ALPN 协商 HTTP/2 |
+| `h3://proxy.example.com` | QUIC 上的 HTTP/3 CONNECT，要求中转支持 UDP 和 CONNECT |
+| `ferry://proxy.example.com` | 先尝试 QUIC 握手，200 ms 后加入 TCP/TLS 竞速。TLS 可协商 h2 或 HTTP/1.1。 |
+| `ssh://user@jump.example.com:22` | SSH 跳板的 `direct-tcpip` 通道 |
+
+`--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址。
+
+```sh
+ssh-ferry --check --debug 10.20.0.8 22 gsjp
+ssh-ferry --check --mode proxy --protocol h3 10.20.0.8 22 gsjp
+ssh-ferry --check --mode direct 10.20.0.8 22
+```
+
+### 如何确认代理支持哪种协议
+
+`ferry://` 适用于提供 HTTP CONNECT 的 TLS 代理。客户端先尝试 QUIC 和 HTTP/3，必要时通过 TCP 上的 TLS 和 ALPN 协商 HTTP/2 或 HTTP/1.1。协议取决于服务端监听、网络可达性和握手协商。请求头无法开启服务端没有提供的协议。SSH 跳板要明确写成 `ssh://`，不会自动试探 SSH 或 SOCKS。
+
+```sh
+ssh-ferry setup office ferry://proxy.example.com:443
+ssh-ferry check 10.20.0.8
+ssh-ferry check --debug 10.20.0.8 2222 office
+```
+
+`check` 总是经过代理，默认目标端口为 22。显示 `tunnel ready` 说明已为该目标成功建立隧道。`via=h3`、`via=h2`、`via=https` 分别表示本次使用了 HTTP/3、HTTP/2、TLS 上的 HTTP/1.1。这个结果只说明本次成功的路径。要验证某一种传输可单独运行 `ssh-ferry check --protocol h3 10.20.0.8 22 office`。指定 `--protocol ferry` 也能临时让已有 HTTPS 节点自动协商。
+
+HTTP 握手成功后，中转还需允许 CONNECT、通过代理认证并能访问目标。若已协商 h3 但代理返回 405，程序会指出 h3 上的 CONNECT 被拒绝。此时可单独检查 `--protocol https`。407 表示需要核对代理认证，502 通常表示代理无法连接目标。代理端记录日志时请隐藏 `Proxy-Authorization`，其中的 Basic 认证值可还原出密码。
+
+`--check` 则遵循当前路由策略，实际建立并关闭 TCP 连接或隧道。使用 SSH 跳板时会认证跳板，不登录最终目标。诊断信息写入 stderr。正常转发时 stdout 只包含隧道数据。
+
+## 中转认证
+
+HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。加密包在客户端解密。代理必须能验证原有账号密码。不要在 URL、命令行参数、JSON 配置或仓库中存放密码。
+
+### 给其他人生成凭据
+
+以 `gsjp` 为例。请为每位使用者准备独立的代理账号，便于日后单独停用。下列命令只在本地处理已有账号，不会在代理端创建账号。
+
+1. 管理员运行 `ssh-ferry token alice gsjp`。按提示输入代理密码，再输入并确认一条独立的解锁口令。输入均不回显。若已有旧的 `PROXY_AUTH`，也可以使用 `ssh-ferry token --from-env gsjp`。
+2. 将输出的 `sf1:…` 密文和节点名交给使用者。通过另一条可信渠道告知解锁口令。请使用密码管理器生成独立的随机口令，至少 12 个字符。
+3. 使用者执行 `ssh-ferry setup gsjp`，粘贴密文，再输入解锁口令。两次输入都隐藏。验证成功后自动保存默认节点、密文和本机解锁记录。无需导出环境变量或手工修改 JSON。
+4. 使用者在 OpenSSH 中配置 `ProxyCommand ssh-ferry %h %p`。如果已有第三个代理参数，它会覆盖本地默认节点。
+
+使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。比如管理员运行 `ssh-ferry token alice proxy.example.com:443`，接收方运行 `ssh-ferry setup office ferry://proxy.example.com:443`。协议可以在同一节点的 HTTPS、H2 和 H3 之间切换。
+
+`sf1:` 使用 Argon2id（64 MiB、3 轮、并行度 4、随机 16 字节盐）从解锁口令派生密钥，使用 AES-256-GCM 和随机 nonce 加密用户名及密码，并绑定代理地址、端口和 TLS 验证名称。新安装只需要解锁一次，不交换公私钥。更换凭据后重新执行 `setup` 即可。
+
+**保护范围**　仅泄露密文时仍需解锁口令。能读取密文和本机解锁记录的人可以还原 Basic 凭据，已授权的使用者也有能力提取原密码。密文没有服务端到期或撤销能力。如需撤销，须在代理端停用账号或修改密码。不要给其他人分发自己的管理员凭据。
+
+### 管理代理
+
+```sh
+ssh-ferry setup
+ssh-ferry setup office ferry://proxy.example.com:443
+ssh-ferry add backup https://backup.example.com:443
+ssh-ferry list
+ssh-ferry backup
+ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
+```
+
+- `setup` 会列出可用节点，直接回车选择当前默认项。也可以输入编号、别名、`HOST:PORT` 或 URL。已有凭据时回车可保留。粘贴旧 Base64 凭据会先在本机加密再保存。
+- `add NAME URL` 新增或更新节点，保留当前默认选择。`setup NAME URL` 同时设置凭据并选为默认。旧写法 `proxy set`、`proxy use`、`proxy list`、`setup --name` 和 `auth token --user` 仍然可用。
+- TLS 使用系统信任库。显式设置 `SSL_CERT_FILE` 时会使用该 PEM 文件中的 CA。通过 IP 访问使用域名证书的代理时，双方可先执行 `ssh-ferry proxy set --server-name proxy.example.com office https://192.0.2.10:443`，再用 `office` 生成或导入凭据。证书必须匹配，程序没有关闭校验的选项。
+- SSH 跳板使用 `SSH_AUTH_SOCK`，或通过 `--identity-file` 指定未加密私钥。加密私钥请先加入 SSH Agent。跳板主机密钥默认从 `~/.ssh/known_hosts` 验证，可通过 `--known-hosts` 覆盖。目标主机继续由 OpenSSH 验证。
+
+### 其他认证方式
+
+| 用途 | 命令 |
+| --- | --- |
+| 只给自己保存账号密码 | `ssh-ferry auth set --user alice gsjp` |
+| 迁移当前环境中的旧值 | `ssh-ferry auth import gsjp`，成功后 `unset PROXY_AUTH PRXOY_AUTH` |
+| 查看或删除本机独立保存的账号 | `ssh-ferry auth list`，`ssh-ferry auth remove gsjp` |
+| 清除当前密文的本机解锁记录 | `ssh-ferry auth lock gsjp` |
+| 重新解锁或首次使用环境中的 `sf1:` 密文 | `ssh-ferry auth unlock gsjp` |
+
+认证优先级从高到低为 `PROXY_AUTH`、兼容拼法 `PRXOY_AUTH`、节点 `proxy_auth`、全局 `proxy_auth`、独立保存的本地凭据。旧的 `base64(username:password)` 仍然可用。Base64 本身可直接解码，且全局旧值会发往所选代理。使用 `setup` 时建议清除旧环境变量，按节点保存。环境变量中的 `sf1:` 可以通过 `auth unlock` 首次解锁，后续命令不再询问。
+
+`setup` 将密文保存在 `~/.config/ssh-ferry/config.json`。`auth set/import` 单独写入同一配置目录中的 `credentials/*.enc`。本地密钥与解锁记录位于 `~/.local/share/ssh-ferry/`，密钥文件和新配置均为 `0600`。`XDG_CONFIG_HOME` 和 `XDG_DATA_HOME` 可更改对应根目录。`SSH_FERRY_KEY_FILE` 可指定本机密钥文件，解锁记录随其目录存放。避免将密钥和密文一起同步。已有旧版配置目录时会兼容读取其中的 `ssh-proxy-wrapper/config.json`。
+
+自动化可以使用 `auth token --password-stdin --code-file FILE --user alice gsjp` 和 `setup --token-stdin --code-file FILE gsjp`。口令文件应为 `0600` 的单行文件，口令与密文分开交付。普通登录不会从 SSH 数据流读取任何口令。
+
+## 高级配置
+
+[config.example.json](config.example.json) 列出了可选设置。参数优先级为命令行、环境变量、JSON、内置默认值。没有配置文件时可以直接运行。所有选项放在位置参数之前。
+
+| CLI | 环境变量 | 默认值或用途 |
+| --- | --- | --- |
+| `--config` | `SSH_PROXY_CONFIG` | 指定配置文件路径 |
+| `--mode` | `SSH_PROXY_MODE` | `auto`、`direct`、`proxy` |
+| 第三个位置参数 | `SSH_PROXY_SERVER` | `ecsbj` 或已设置的默认节点 |
+| `--protocol` | `SSH_PROXY_PROTOCOL` | 覆盖节点的传输协议 |
+| `--direct-timeout` | `SSH_PROXY_TIMEOUT` | `800ms`，也接受 `0.8` 秒 |
+| `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，限制强制直连或中转建连，不限制已建立的会话 |
+| `--fallback-delay` | `SSH_PROXY_FALLBACK_DELAY` | `200ms` |
+| `--debug` | `SSH_PROXY_DEBUG` | 默认关闭，设为 `1` 打开 |
+| JSON 的 `direct_cidrs` | `SSH_PROXY_DIRECT_CIDRS` | 额外允许直连的网段，以逗号分隔，例如 `100.64.0.0/10` |
+
+## 测试与发布
+
+```sh
+make test
+make race
+make openssh-test
+make bench
+make release
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
+常规测试使用本地回环服务、临时证书和临时密钥。`make openssh-test` 额外调用系统 OpenSSH 客户端和本地测试服务。`make bench` 比较回环建连耗时，实际线路的协议选择应结合端到端测试。
+
+[GitHub Actions](.github/workflows/ci.yml) 在推送分支、PR 和手动触发时执行 macOS、Ubuntu 测试及四平台构建。推送 `v1.2.3` 形式的版本标签，验证通过后会自动创建 GitHub Release，附上四个二进制和 `SHA256SUMS`。带后缀的标签如 `v1.2.3-rc.1` 发布为预发行版。工作流只发布到 GitHub，不登录或更新任何服务器。

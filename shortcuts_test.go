@@ -1,0 +1,156 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestFerryProtocol(t *testing.T) {
+	isolated(t)
+	c, err := loadConfig(options{}, "ferry://proxy.example.org")
+	if err != nil || c.mode != "auto" || c.proxy.protocol != "ferry" || c.proxy.addr != "proxy.example.org:443" {
+		t.Fatal(c.proxy, err)
+	}
+	c, err = loadConfig(options{protocol: "ferry"}, "gsjp")
+	if err != nil || c.proxy.protocol != "ferry" {
+		t.Fatal(c.proxy, err)
+	}
+}
+
+func TestRejectAutoProtocol(t *testing.T) {
+	isolated(t)
+	const oldURL = "auto://proxy.example.org"
+	for _, args := range [][]string{
+		{"add", "office", oldURL},
+		{"setup", "--token-stdin", oldURL},
+		{"proxy", "use", oldURL},
+	} {
+		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "unsupported proxy protocol") {
+			t.Fatalf("expected rejection for %v, got %v", args, err)
+		}
+	}
+	path, err := configPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("rejected proxy must not write config")
+	}
+	if _, err := loadConfig(options{protocol: "ferry"}, oldURL); err == nil {
+		t.Fatal("override accepted the old URL scheme")
+	}
+	if _, err := loadConfig(options{protocol: "auto"}, "gsjp"); err == nil {
+		t.Fatal("accepted --protocol auto")
+	}
+	t.Setenv("SSH_PROXY_PROTOCOL", "auto")
+	if _, err := loadConfig(options{}, "gsjp"); err == nil {
+		t.Fatal("accepted old environment variable value")
+	}
+}
+
+func TestProxyShortcuts(t *testing.T) {
+	isolated(t)
+	runCLI := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(args, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatal(args, err)
+		}
+		return out.String()
+	}
+	if runCLI() != runCLI("list") {
+		t.Fatal("default listing")
+	}
+	if err := run([]string{"-"}, nil, io.Discard, io.Discard); err == nil {
+		t.Fatal("unexpected previous proxy")
+	}
+	runCLI("add", "office", "ferry://proxy.example.org:8443")
+	runCLI("office")
+	runCLI("office")
+	var rows []proxyRow
+	if err := json.Unmarshal([]byte(runCLI("list", "--json")), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 || !rows[0].Previous || rows[0].Number != 1 || !rows[3].Default || rows[3].URL != "ferry://proxy.example.org:8443" {
+		t.Fatal(rows)
+	}
+	runCLI("-")
+	if !strings.Contains(runCLI("status"), "ecsbj") {
+		t.Fatal("previous")
+	}
+	runCLI("-")
+	if !strings.Contains(runCLI("status"), "office") {
+		t.Fatal("toggle")
+	}
+	runCLI("2")
+	if !strings.Contains(runCLI("status"), "gsjp") {
+		t.Fatal("number")
+	}
+	path, _ := configPath("")
+	before, _ := os.ReadFile(path)
+	for _, unknown := range []string{"0", "999", "gs", "new.example.org:443"} {
+		if err := run([]string{unknown}, nil, io.Discard, io.Discard); err == nil {
+			t.Fatal(unknown)
+		}
+	}
+	t.Setenv("SSH_PROXY_SERVER", "gssg")
+	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
+	t.Setenv("PROXY_AUTH", "private-placeholder")
+	var status map[string]string
+	if err := json.Unmarshal([]byte(runCLI("status", "--json")), &status); err != nil || status["proxy"] != "gssg" || status["url"] != "ferry://sg.globalstaros.com:443" {
+		t.Fatal(status, err)
+	}
+	after, _ := os.ReadFile(path)
+	if !bytes.Equal(before, after) {
+		t.Fatal("unexpected config write")
+	}
+}
+
+func TestShortTokenSetup(t *testing.T) {
+	isolated(t)
+	code := writeFile(t, "code", []byte("sample secure setup code"))
+	var token, log bytes.Buffer
+	if err := run([]string{"token", "--password-stdin", "--code-file", code, "test-user", "proxy.example.org:443"}, strings.NewReader("only-a-test"), &token, &log); err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.TrimSpace(token.String())
+	if !strings.HasPrefix(raw, tokenPrefix) {
+		t.Fatal("missing token")
+	}
+	if err := run([]string{"setup", "--token-stdin", "--code-file", code, "office", "ferry://proxy.example.org"}, &token, io.Discard, &log); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(options{}, "")
+	if err != nil || c.proxy.protocol != "ferry" || c.proxy.addr != "proxy.example.org:443" {
+		t.Fatal(err)
+	}
+	if _, err := c.proxy.authorization(); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"list"}, {"status"}, {"status", "--json"}, {"list", "--json"}} {
+		if err := run(args, nil, &log, &log); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range []string{raw, "test-user", "only-a-test"} {
+		if strings.Contains(log.String(), s) {
+			t.Fatal("secret in management output")
+		}
+	}
+}
+
+func TestLegacyHostNames(t *testing.T) {
+	isolated(t)
+	t.Setenv("SSH_PROXY_MODE", "proxy")
+	t.Setenv("PROXY_AUTH", "broken-value")
+	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "add"} {
+		err := run([]string{host, "22"}, nil, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "PROXY_AUTH") {
+			t.Fatalf("unexpected dispatch for %s: %v", host, err)
+		}
+	}
+}

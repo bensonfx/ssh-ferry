@@ -1,0 +1,10 @@
+/dist/
+/ssh-ferry
+/ssh-proxy-wrapper
+*.test
+*.prof
+.DS_Store
+/.linux-test/
+*.key
+*.enc
+/config.json

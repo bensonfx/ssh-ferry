@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type options struct {
+	config, mode, protocol               string
+	directTimeout, connectTimeout, delay string
+	debug                                *bool
+}
+
+type fileConfig struct {
+	ProxyAuth      string               `json:"proxy_auth,omitempty"`
+	Mode           string               `json:"mode,omitempty"`
+	PreviousProxy  string               `json:"previous_proxy,omitempty"`
+	DefaultProxy   string               `json:"default_proxy,omitempty"`
+	DirectTimeout  string               `json:"direct_timeout,omitempty"`
+	ConnectTimeout string               `json:"connect_timeout,omitempty"`
+	FallbackDelay  string               `json:"fallback_delay,omitempty"`
+	DirectCIDRs    []string             `json:"direct_cidrs,omitempty"`
+	Debug          bool                 `json:"debug,omitempty"`
+	Proxies        map[string]proxySpec `json:"proxies,omitempty"`
+}
+
+type proxySpec struct {
+	ProxyAuth    string `json:"proxy_auth,omitempty"`
+	URL          string `json:"url,omitempty"`
+	RequireAuth  bool   `json:"require_auth,omitempty"`
+	ServerName   string `json:"server_name,omitempty"`
+	IdentityFile string `json:"identity_file,omitempty"`
+	KnownHosts   string `json:"known_hosts,omitempty"`
+}
+
+type endpoint struct {
+	proxySpec
+	protocol, addr, user string
+}
+
+type config struct {
+	mode                                 string
+	proxy                                endpoint
+	directTimeout, connectTimeout, delay time.Duration
+	cidrs                                []netip.Prefix
+	debug                                bool
+}
+
+func expand(path string) (string, error) {
+	if !strings.HasPrefix(path, "~/") {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, path[2:]), nil
+}
+
+func configPath(path string) (string, error) {
+	if path != "" {
+		return expand(path)
+	}
+	base, err := expand(cmp.Or(os.Getenv("XDG_CONFIG_HOME"), "~/.config"))
+	if err != nil {
+		return "", err
+	}
+	current := filepath.Join(base, "ssh-ferry", "config.json")
+	if _, err := os.Stat(current); errors.Is(err, os.ErrNotExist) {
+		legacy := filepath.Join(base, "ssh-proxy-wrapper", "config.json")
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy, nil
+		}
+	}
+	return current, nil
+}
+
+func readConfig(path string, f *fileConfig) error {
+	optional := path == ""
+	path, err := configPath(path)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(path)
+	if optional && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(f); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("extra data after config")
+	}
+	return nil
+}
+
+// For compatibility SSH_PROXY_TIMEOUT accepts a decimal number of seconds.
+func duration(s string, allowZero bool) (time.Duration, error) {
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		s += "s"
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil || v < 0 || (!allowZero && v == 0) {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return v, nil
+}
+
+func loadConfig(o options, proxy string) (c config, err error) {
+	var f fileConfig
+	if err = readConfig(cmp.Or(o.config, os.Getenv("SSH_PROXY_CONFIG")), &f); err != nil {
+		return
+	}
+	return f.resolve(o, proxy)
+}
+
+func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
+	c.mode = cmp.Or(o.mode, os.Getenv("SSH_PROXY_MODE"), f.Mode, "auto")
+	if c.mode != "auto" && c.mode != "proxy" && c.mode != "direct" {
+		return c, fmt.Errorf("invalid mode %q", c.mode)
+	}
+	c.debug = f.Debug
+	if o.debug != nil {
+		c.debug = *o.debug
+	} else if v := os.Getenv("SSH_PROXY_DEBUG"); v != "" {
+		if c.debug, err = strconv.ParseBool(v); err != nil {
+			return
+		}
+	}
+	c.directTimeout, err = duration(cmp.Or(o.directTimeout, os.Getenv("SSH_PROXY_TIMEOUT"), f.DirectTimeout, "800ms"), false)
+	if err != nil {
+		return
+	}
+	c.connectTimeout, err = duration(cmp.Or(o.connectTimeout, os.Getenv("SSH_PROXY_CONNECT_TIMEOUT"), f.ConnectTimeout, "10s"), false)
+	if err != nil {
+		return
+	}
+	c.delay, err = duration(cmp.Or(o.delay, os.Getenv("SSH_PROXY_FALLBACK_DELAY"), f.FallbackDelay, "200ms"), true)
+	if err != nil {
+		return
+	}
+	if v := os.Getenv("SSH_PROXY_DIRECT_CIDRS"); v != "" {
+		f.DirectCIDRs = strings.Split(v, ",")
+	}
+	for _, s := range f.DirectCIDRs {
+		p, e := netip.ParsePrefix(strings.TrimSpace(s))
+		if e != nil {
+			return c, e
+		}
+		c.cidrs = append(c.cidrs, p.Masked())
+	}
+	if c.mode == "direct" {
+		return
+	}
+	key := cmp.Or(proxy, os.Getenv("SSH_PROXY_SERVER"), f.DefaultProxy, "ecsbj")
+	spec := f.proxySpec(key)
+	spec.ProxyAuth = cmp.Or(spec.ProxyAuth, f.ProxyAuth)
+	c.proxy, err = parseEndpoint(spec, cmp.Or(o.protocol, os.Getenv("SSH_PROXY_PROTOCOL")))
+	return
+}
+
+var builtins = map[string]string{
+	"ecsbj": "https://101.200.13.198:443",
+	"gssg":  "https://sg.globalstaros.com:443",
+	"gsjp":  "https://jp.globalstaros.com:443",
+}
+
+func (f fileConfig) proxySpec(key string) proxySpec {
+	s := f.Proxies[key]
+	if s.URL == "" {
+		if url, ok := builtins[key]; ok {
+			s.URL, s.RequireAuth = url, true
+		} else {
+			s.URL = key
+		}
+	}
+	return s
+}
+
+func address(host, port string) (string, error) {
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return "", errors.New("expected a port from 1 to 65535")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if ip, e := netip.ParseAddr(host); e == nil && ip.Zone() == "" {
+		host = ip.Unmap().String()
+	} else {
+		if host == "" || len(host) > 254 {
+			return "", errors.New("invalid hostname")
+		}
+		for _, r := range host {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || strings.ContainsRune("-._", r)) {
+				return "", errors.New("invalid hostname, expected DNS name or IP literal")
+			}
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(p))), nil
+}
+
+func parseEndpoint(s proxySpec, override string) (endpoint, error) {
+	raw := s.URL
+	bare := !strings.Contains(raw, "://")
+	if bare {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+		return endpoint{}, errors.New("invalid proxy URL")
+	}
+	proto := cmp.Or(override, u.Scheme)
+	if (proto == "ssh") != (u.Scheme == "ssh") {
+		return endpoint{}, errors.New("SSH requires an ssh://user@host endpoint")
+	}
+	for _, name := range []string{u.Scheme, proto} {
+		switch name {
+		case "https", "ferry", "h2", "h3", "ssh":
+		default:
+			return endpoint{}, errors.New("unsupported proxy protocol")
+		}
+	}
+	port := u.Port()
+	if bare && port == "" {
+		return endpoint{}, errors.New("unknown proxy alias, expected HOST:PORT or a URL")
+	}
+	if port == "" {
+		port = "443"
+		if proto == "ssh" {
+			port = "22"
+		}
+	}
+	if _, hasPassword := u.User.Password(); hasPassword || (u.User != nil && proto != "ssh") {
+		return endpoint{}, errors.New("proxy credentials in URLs are not allowed")
+	}
+	if proto == "ssh" && u.User.Username() == "" {
+		return endpoint{}, errors.New("SSH proxy username required")
+	}
+	addr, err := address(u.Hostname(), port)
+	if err != nil {
+		return endpoint{}, err
+	}
+	return endpoint{proxySpec: s, protocol: proto, addr: addr, user: u.User.Username()}, nil
+}

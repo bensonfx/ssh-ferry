@@ -1,0 +1,115 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func isolated(t testing.TB) {
+	t.Helper()
+	for _, key := range []string{"SSH_PROXY_CONFIG", "SSH_PROXY_MODE", "SSH_PROXY_DEBUG", "SSH_PROXY_PROTOCOL", "SSH_PROXY_SERVER", "SSH_PROXY_TIMEOUT", "SSH_PROXY_DIRECT_CIDRS", "SSH_PROXY_FALLBACK_DELAY", "SSH_PROXY_CONNECT_TIMEOUT", "SSL_CERT_FILE", "PROXY_AUTH", "SSH_AUTH_SOCK"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("PRXOY_AUTH", "")
+	t.Setenv("SSH_FERRY_KEY_FILE", "")
+}
+
+func writeFile(t testing.TB, name string, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLegacy(t *testing.T) {
+	isolated(t)
+	for alias, addr := range map[string]string{"": "101.200.13.198:443", "ecsbj": "101.200.13.198:443", "gsjp": "jp.globalstaros.com:443", "gssg": "sg.globalstaros.com:443", "test.local:81": "test.local:81"} {
+		c, err := loadConfig(options{}, alias)
+		if err != nil || c.proxy.addr != addr || c.mode != "auto" || c.proxy.protocol != "https" || c.directTimeout != 800*time.Millisecond || c.delay != 200*time.Millisecond {
+			t.Errorf("alias %q: %+v %v", alias, c, err)
+		}
+	}
+}
+
+func TestConfig(t *testing.T) {
+	isolated(t)
+	path := writeFile(t, "config.json", []byte(`{
+		"mode":"proxy","default_proxy":"example","direct_timeout":"1s",
+		"proxies":{"example":{"url":"h3://[::1]","server_name":"proxy.test"}}
+	}`))
+	t.Setenv("SSH_PROXY_CONFIG", path)
+	t.Setenv("SSH_PROXY_TIMEOUT", "0.25")
+	t.Setenv("SSH_PROXY_DIRECT_CIDRS", "100.64.0.0/10, 2001:db8::/32")
+	t.Setenv("SSH_PROXY_DEBUG", "true")
+	t.Setenv("SSH_PROXY_PROTOCOL", "h2")
+	d := false
+	c, err := loadConfig(options{mode: "auto", protocol: "https", debug: &d}, "")
+	if err != nil || c.mode != "auto" || c.proxy.addr != "[::1]:443" || c.proxy.protocol != "https" || c.proxy.ServerName != "proxy.test" || c.directTimeout != 250*time.Millisecond || c.debug || len(c.cidrs) != 2 {
+		t.Fatalf("merge %+v %v", c, err)
+	}
+	c, err = loadConfig(options{}, "gsjp")
+	if err != nil || c.mode != "proxy" || c.proxy.protocol != "h2" || !c.debug {
+		t.Fatalf("overrides %+v %v", c, err)
+	}
+	for _, bad := range []string{`{"unknown":1}`, `{} {}`, `{"connect_timeout":"0s"}`, `{"mode":"bad"}`} {
+		if _, err := loadConfig(options{config: writeFile(t, "bad", []byte(bad))}, ""); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestValidation(t *testing.T) {
+	isolated(t)
+	for _, bad := range []string{"ftp://example.org", "host", "host:0", "host:65536", "ssh://example.org", "https://u:secret@host", "http://h", "h2://h/path", "h3://host:", "ssh://u:pwd@host", "http://bad\nrequest", "https://host?attr=a"} {
+		_, err := parseEndpoint(proxySpec{URL: bad}, "")
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("unsafe proxy %q: %v", bad, err)
+		}
+	}
+	for _, bad := range []string{"host\r\nheader", "test:22", "example.org/path", "foo@bar", ""} {
+		if _, err := address(bad, "22"); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	for _, bad := range []string{"0", "65536", "-1", "test", "22\n"} {
+		if _, err := address("localhost", bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if addr, err := address("[2001:db8::1]", "22"); err != nil || addr != "[2001:db8::1]:22" {
+		t.Fatal(addr, err)
+	}
+	var out, stderr bytes.Buffer
+	if err := run([]string{"--version"}, nil, &out, &stderr); err != nil || !strings.HasPrefix(out.String(), "ssh-ferry ") {
+		t.Fatal(out.String(), err)
+	}
+}
+
+func TestBuiltinAuthRequiredOnlyForProxy(t *testing.T) {
+	isolated(t)
+	for _, name := range []string{"ecsbj", "gsjp", "gssg"} {
+		c, err := loadConfig(options{}, name)
+		if err != nil || !c.proxy.RequireAuth {
+			t.Fatal(name, err)
+		}
+		if err := run([]string{"--check", "--mode", "proxy", "example.invalid", "22", name}, nil, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "PROXY_AUTH") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	isolated(t)
+	c, err := loadConfig(options{config: "config.example.json"}, "")
+	if err != nil || c.proxy.protocol != "https" || !c.proxy.RequireAuth {
+		t.Fatal(c, err)
+	}
+}

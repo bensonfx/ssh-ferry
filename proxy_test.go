@@ -1,0 +1,286 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/pem"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go/http3"
+)
+
+const testBanner = "SSH-2.0-test\r\n"
+const testAuth = "dummy:unit test"
+
+type localProxy struct {
+	addr        string
+	requests    atomic.Int64
+	lastVersion atomic.Int32
+}
+
+// Bind TCP and UDP on the same loopback port. The test proxy does not
+// resolve or connect to the supplied CONNECT authority.
+func startProxy(t testing.TB, target string, h3 bool, status int) *localProxy {
+	t.Helper()
+	p := new(localProxy)
+	token := base64.StdEncoding.EncodeToString([]byte(testAuth))
+	t.Setenv("PROXY_AUTH", token)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.requests.Add(1)
+		p.lastVersion.Store(int32(r.ProtoMajor))
+		if r.Method != "CONNECT" || r.Host != target || r.Header.Get("Proxy-Authorization") != "Basic "+token || r.Header.Get("X-Forwarded-Network") != "" || r.Header.Get("Content-Type") != "" {
+			t.Errorf("unexpected CONNECT method, host or headers, received %q %q", r.Method, r.Host)
+			w.WriteHeader(400)
+			return
+		}
+		if status == 0 {
+			<-r.Context().Done()
+			return
+		}
+		if status != 200 {
+			http.Error(w, "sensitive response body", status)
+			return
+		}
+		if r.ProtoMajor == 1 {
+			conn, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"+testBanner)
+			io.Copy(conn, rw.Reader)
+			io.WriteString(conn, "<EOF>")
+			return
+		}
+		w.WriteHeader(200)
+		io.WriteString(w, testBanner)
+		w.(http.Flusher).Flush()
+		io.Copy(w, r.Body)
+		io.WriteString(w, "<EOF>")
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	p.addr = srv.Listener.Addr().String()
+	cert := srv.TLS.Certificates[0]
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	t.Setenv("SSL_CERT_FILE", writeFile(t, "ca.pem", ca))
+	udp, err := net.ListenPacket("udp", p.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udp.Close() })
+	if h3 {
+		s := &http3.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}, Handler: handler}
+		go s.Serve(udp)
+		t.Cleanup(func() { s.Close() })
+	}
+	// When h3 is off the open socket silently drops QUIC packets.
+	return p
+}
+
+func TestCONNECT(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "private.invalid:2222", true, 200)
+	for _, test := range []struct {
+		protocol string
+		major    int32
+	}{{"https", 1}, {"h2", 2}, {"h3", 3}, {"ferry", 3}} {
+		t.Run(test.protocol, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			body := bytes.Repeat([]byte{1, 0, 3, 128, 9, 255}, 256<<10)
+			n := p.requests.Load()
+			err := run([]string{"--mode", "proxy", "--debug", "--fallback-delay", "1s", "private.invalid", "2222", test.protocol + "://" + p.addr}, bytes.NewReader(body), &out, &stderr)
+			if err != nil {
+				t.Fatalf("%v, %s", err, stderr.String())
+			}
+			if p.requests.Load() != n+1 || p.lastVersion.Load() != test.major {
+				t.Fatalf("request count=%d, version=%d", p.requests.Load()-n, p.lastVersion.Load())
+			}
+			if strings.Contains(stderr.String(), testAuth) || strings.Contains(stderr.String(), base64.StdEncoding.EncodeToString([]byte(testAuth))) {
+				t.Fatal("leaked proxy auth")
+			}
+			want := append([]byte(testBanner), body...)
+			want = append(want, "<EOF>"...)
+			if !bytes.Equal(out.Bytes(), want) {
+				t.Fatalf("bad duplex payload: %d, expected %d", out.Len(), len(want))
+			}
+		})
+	}
+}
+
+func TestFerryTLSFallback(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "[2001:db8::5]:22", false, 200)
+	var out, stderr bytes.Buffer
+	err := run([]string{"--check", "--fallback-delay", "15ms", "--connect-timeout", "2s", "2001:db8::5", "22", "ferry://" + p.addr}, nil, &out, &stderr)
+	if err != nil || p.lastVersion.Load() != 2 || p.requests.Load() != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), "via=h2") {
+		t.Fatal(err, stderr.String())
+	}
+}
+
+func TestFerryRaceOnlyOneCONNECT(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "192.0.2.33:22", true, 200)
+	for i := 0; i < 6; i++ {
+		err := run([]string{"--check", "--fallback-delay", "0", "192.0.2.33", "22", "ferry://" + p.addr}, nil, io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.requests.Load() != 6 {
+		t.Errorf("CONNECTs = %d", p.requests.Load())
+	}
+}
+
+func TestDirectBudget(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "10.1.2.3:22", false, 200)
+	// The already-expired setup budget prevents a real private network dial.
+	c, err := loadConfig(options{}, p.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.directTimeout = -time.Second
+	conn, via, err := c.connect(t.Context(), "10.1.2.3:22", log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if via != "https" || p.requests.Load() != 1 {
+		t.Fatal("budget failure did not use proxy")
+	}
+}
+
+func TestStatusAndAuth(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "remote.test:22", true, 407)
+	for _, proto := range []string{"https", "h2", "h3", "ferry"} {
+		n := p.requests.Load()
+		err := run([]string{"--mode", "proxy", "--check", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "sensitive") || p.requests.Load() != n+1 {
+			t.Fatal(proto, err)
+		}
+	}
+	t.Setenv("PROXY_AUTH", "broken-credential")
+	if _, err := (endpoint{}).proxyRequest("localhost:22"); err == nil || strings.Contains(err.Error(), "broken-credential") {
+		t.Fatal("invalid auth not handled safely")
+	}
+}
+
+func TestCertificateRejection(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "private.invalid:22", true, 200)
+	for _, proto := range []string{"https", "h2", "h3", "ferry"} {
+		c, err := loadConfig(options{mode: "proxy", delay: "1s"}, proto+"://"+p.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.proxy.ServerName = "wrong.invalid"
+		_, _, err = c.connect(t.Context(), "private.invalid:22", log.New(io.Discard, "", 0))
+		if !certificateError(err) || p.requests.Load() != 0 {
+			t.Fatalf("%s certificate check: %v", proto, err)
+		}
+	}
+}
+
+func TestConnectTimeout(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "remote.test:22", true, 0)
+	for _, proto := range []string{"https", "h2", "h3"} {
+		start := time.Now()
+		c, err := loadConfig(options{mode: "proxy", connectTimeout: "150ms"}, proto+"://"+p.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = c.connect(context.Background(), "remote.test:22", log.New(io.Discard, "", 0))
+		if err == nil || time.Since(start) > 2*time.Second {
+			t.Fatal(proto, err)
+		}
+	}
+}
+
+func BenchmarkCONNECT(b *testing.B) {
+	isolated(b)
+	p := startProxy(b, "private.invalid:22", true, 200)
+	logger := log.New(io.Discard, "", 0)
+	for _, proto := range []string{"https", "h2", "h3"} {
+		b.Run(proto, func(b *testing.B) {
+			c, err := loadConfig(options{mode: "proxy"}, proto+"://"+p.addr)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				conn, _, err := c.connect(b.Context(), "private.invalid:22", logger)
+				if err != nil {
+					b.Fatal(err)
+				}
+				conn.Close()
+			}
+		})
+	}
+}
+
+func TestCheckUsesProxyEvenForLocalTargets(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "127.0.0.1:22", true, 200)
+	t.Setenv("SSH_PROXY_MODE", "direct")
+	t.Setenv("SSH_PROXY_SERVER", "ferry://"+p.addr)
+	var out, log bytes.Buffer
+	if err := run([]string{"check", "--fallback-delay", "1s", "127.0.0.1"}, nil, &out, &log); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "via=h3") || !strings.Contains(log.String(), p.addr) || p.requests.Load() != 1 || out.Len() != 0 {
+		t.Fatal(log.String())
+	}
+}
+
+func TestNegotiatingHTTPDoesNotGuaranteeCONNECT(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "target.invalid:22", true, 405)
+	var log bytes.Buffer
+	err := run([]string{"check", "--fallback-delay", "1s", "target.invalid", "22", "ferry://" + p.addr}, nil, io.Discard, &log)
+	if err == nil || !strings.Contains(err.Error(), "h3 CONNECT: HTTP 405") || strings.Contains(log.String(), "ready") || p.requests.Load() != 1 {
+		t.Fatal(err, log.String())
+	}
+}
+
+func TestFerryHTTP1Only(t *testing.T) {
+	isolated(t)
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 || r.Method != "CONNECT" || r.Host != "target.invalid:22" {
+			t.Error("expected a standard HTTP/1.1 CONNECT")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+	t.Setenv("SSL_CERT_FILE", writeFile(t, "ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})))
+	addr := s.Listener.Addr().String()
+	udp, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	var log bytes.Buffer
+	if err := run([]string{"check", "--fallback-delay", "5ms", "target.invalid", "22", "ferry://" + addr}, nil, io.Discard, &log); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "via=https") {
+		t.Fatal(log.String())
+	}
+}
