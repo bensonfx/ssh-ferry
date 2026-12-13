@@ -59,6 +59,10 @@ func profilePath(scope string) (string, error) {
 // Write a fully populated private file before publishing its name. A hard
 // link is create-only, so concurrent initializations cannot replace a key.
 func writePrivate(path string, data []byte, replace bool) error {
+	return atomicPrivate(path, data, replace, true)
+}
+
+func atomicPrivate(path string, data []byte, replace, syncDisk bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -68,7 +72,7 @@ func writePrivate(path string, data []byte, replace bool) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
+	if _, err = f.Write(data); err == nil && syncDisk {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
@@ -184,7 +188,14 @@ func loadProfile(path string) (credential, error) {
 
 func (p endpoint) authorization() (string, error) {
 	scope := p.scope()
-	raw := cmp.Or(environmentAuth(), p.ProxyAuth)
+	raw := environmentAuth()
+	if raw == "" {
+		raw = p.ProxyAuth
+		if p.globalAuth && strings.HasPrefix(raw, globalPrefix) {
+			raw = localPrefix + strings.TrimPrefix(raw, globalPrefix)
+			scope = globalConfigScope
+		}
+	}
 	if raw == "" {
 		path, err := profilePath(scope)
 		if err != nil {
@@ -371,6 +382,49 @@ func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
 	fmt.Fprintf(stderr, "Stored encrypted credential for %q\n", scope)
 	if environmentAuth() != "" || c.proxy.ProxyAuth != "" {
 		fmt.Fprintln(stderr, "Environment and config.json override saved profiles. Remove those overrides to use this profile.")
+	}
+	return nil
+}
+
+// Preserve the legacy global fallback without making a node-bound ciphertext
+// usable at other endpoints. A real proxy scope always includes a port.
+const globalConfigScope = "global-proxy-auth"
+const globalPrefix = localPrefix + "global:"
+
+func legacyAuth(raw string) bool {
+	return raw != "" && !strings.HasPrefix(raw, tokenPrefix) && !strings.HasPrefix(raw, localPrefix)
+}
+
+func upgradeAuth(scope, raw string) (string, error) {
+	plain, err := decodeCredential(scope, raw)
+	if err != nil {
+		return "", err
+	}
+	defer clear(plain)
+	return sealLocal(scope, plain)
+}
+
+func (f *fileConfig) upgradeLegacy() error {
+	if legacyAuth(f.ProxyAuth) {
+		token, err := upgradeAuth(globalConfigScope, f.ProxyAuth)
+		if err != nil {
+			return err
+		}
+		f.ProxyAuth = globalPrefix + strings.TrimPrefix(token, localPrefix)
+	}
+	for name, spec := range f.Proxies {
+		if !legacyAuth(spec.ProxyAuth) {
+			continue
+		}
+		p, err := parseEndpoint(f.proxySpec(name), "")
+		if err != nil {
+			return err
+		}
+		spec.ProxyAuth, err = upgradeAuth(p.scope(), spec.ProxyAuth)
+		if err != nil {
+			return err
+		}
+		f.Proxies[name] = spec
 	}
 	return nil
 }

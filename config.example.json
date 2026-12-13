@@ -4,6 +4,12 @@
   "direct_timeout": "150ms",
   "connect_timeout": "10s",
   "fallback_delay": "200ms",
+  "cache": {
+    "mode": "safe",
+    "direct_ttl": "15m",
+    "proxy_ttl": "5m",
+    "max_entries": 256
+  },
   "direct_cidrs": [],
   "proxies": {
     "ecsbj": {

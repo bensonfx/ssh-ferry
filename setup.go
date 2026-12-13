@@ -113,6 +113,9 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 }
 
 func saveConfig(path string, f fileConfig) error {
+	if err := f.upgradeLegacy(); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
@@ -148,6 +151,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 	server := fs.String("server-name", "", "TLS certificate name / SNI")
 	identity := fs.String("identity-file", "", "SSH jump private key file")
 	hosts := fs.String("known-hosts", "", "SSH jump known_hosts file")
+	fromEnv := fs.Bool("from-env", false, "save PROXY_AUTH or PRXOY_AUTH for this proxy during setup")
 	pipe := fs.Bool("token-stdin", false, "read a proxy credential from stdin during setup")
 	code := fs.String("code-file", "", "read unlock passphrase from a private file during setup")
 	if err := fs.Parse(args); err != nil {
@@ -156,7 +160,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 		}
 		return err
 	}
-	if action != "setup" && (*name != "" || *pipe || *code != "") {
+	if *fromEnv && *pipe || action != "setup" && (*fromEnv || *name != "" || *pipe || *code != "") {
 		return errors.New(usage)
 	}
 	path, err := configPath(cmp.Or(*cfg, os.Getenv("SSH_PROXY_CONFIG")))
@@ -208,7 +212,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 		}
 		if action == "setup" && key == "" {
 			key = cmp.Or(f.DefaultProxy, "ecsbj")
-			if !*pipe {
+			if !*pipe && !*fromEnv {
 				if err := f.listProxies(stderr, false); err != nil {
 					return err
 				}
@@ -262,8 +266,19 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 			spec.KnownHosts = *hosts
 		}
 		if action == "setup" {
+			if *fromEnv && p.protocol == "ssh" {
+				return errors.New("SSH jumps do not use PROXY_AUTH")
+			}
 			if p.protocol != "ssh" {
-				value, err := readSecret(in, stderr, *pipe, "Proxy credential (hidden, Enter to keep current): ")
+				var value []byte
+				if *fromEnv {
+					value = []byte(environmentAuth())
+					if len(value) == 0 {
+						return errors.New("set PROXY_AUTH or PRXOY_AUTH to import")
+					}
+				} else {
+					value, err = readSecret(in, stderr, *pipe, "Proxy credential (hidden, Enter to keep current): ")
+				}
 				if err != nil {
 					return err
 				}
@@ -276,12 +291,7 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 						}
 					} else {
 						// Upgrade legacy Base64 before persisting anything.
-						plain, e := decodeCredential(p.scope(), raw)
-						if e != nil {
-							return e
-						}
-						raw, err = sealLocal(p.scope(), plain)
-						clear(plain)
+						raw, err = upgradeAuth(p.scope(), raw)
 						if err != nil {
 							return err
 						}

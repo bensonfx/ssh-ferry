@@ -38,6 +38,8 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	}
 	if !port {
 		switch args[0] {
+		case "cache":
+			return cacheCommand(args[1:], out)
 		case "check":
 			proxyCheck = true
 			args = args[1:]
@@ -67,6 +69,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 
   ssh-ferry list [--json]                List numbered proxies (* default)
   ssh-ferry status [--json]              Show effective routing settings
+  ssh-ferry cache [prune|clear|reset]    Manage encrypted route hints
   ssh-ferry check HOST [PORT [PROXY]]    Test a proxy tunnel (default port 22)
   ssh-ferry NAME | NUMBER | -            Select a saved proxy or go back
   ssh-ferry setup [NAME] [PROXY]         Save credentials and select a proxy
@@ -86,6 +89,8 @@ Connection options (put before HOST):`)
 	fs.StringVar(&o.directTimeout, "direct-timeout", "", "auto direct budget (default "+defaultDirectTimeout.String()+")")
 	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "proxy or forced direct budget (default 10s)")
 	fs.StringVar(&o.delay, "fallback-delay", "", "delay before TLS races QUIC (default 200ms)")
+	fs.StringVar(&o.cache, "cache", "", "route cache: safe (default), adaptive or off")
+	noCache := fs.Bool("no-cache", false, "bypass route cache for this connection")
 	check := fs.Bool("check", false, "connect and close without relaying data")
 	preconnect := fs.Bool("preconnect", true, "overlap proxy handshake with slow auto direct attempts")
 	debug := fs.Bool("debug", false, "log connection decisions to stderr")
@@ -127,6 +132,9 @@ Connection options (put before HOST):`)
 			o.debug = debug
 		}
 	})
+	if *noCache || *check {
+		o.cache = "off"
+	}
 	cfg, err := loadConfig(o, fs.Arg(2))
 	if err != nil {
 		return err

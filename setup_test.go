@@ -96,3 +96,43 @@ func TestSetupLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUpgradeOnSave(t *testing.T) {
+	isolated(t)
+	raw := base64.StdEncoding.EncodeToString([]byte(testAuth + "\n"))
+	path := writeFile(t, "config.json", []byte(`{"proxy_auth":"`+raw+`","proxies":{"gsjp":{"proxy_auth":"`+raw+`"}}}`))
+	t.Setenv("SSH_PROXY_CONFIG", path)
+	if err := run([]string{"gsjp"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if bytes.Contains(data, []byte(raw)) || bytes.Count(data, []byte(localPrefix)) != 2 {
+		t.Fatal("legacy value persisted")
+	}
+	for _, node := range []string{"gsjp", "ecsbj"} {
+		c, err := loadConfig(options{}, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := c.proxy.authorization()
+		if err != nil || a != "Basic "+base64.StdEncoding.EncodeToString([]byte(testAuth)) {
+			t.Fatal("upgrade failed", err)
+		}
+	}
+	t.Setenv("PRXOY_AUTH", raw)
+	if err := run([]string{"setup", "--from-env", "gssg"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(path)
+	if bytes.Contains(data, []byte(raw)) || bytes.Count(data, []byte(localPrefix)) != 3 {
+		t.Fatal("env migration")
+	}
+	t.Setenv("PROXY_AUTH", "bad")
+	if err := run([]string{"setup", "--from-env", "gssg"}, nil, io.Discard, io.Discard); err == nil {
+		t.Fatal("accepted malformed value")
+	}
+	after, _ := os.ReadFile(path)
+	if !bytes.Equal(data, after) {
+		t.Fatal("overwrote config")
+	}
+}

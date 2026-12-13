@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -20,18 +21,38 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 		return conn, "direct", err
 	}
 	var warm <-chan handshakeResult
+	var hint *routeHint
+	start := time.Now()
 	if c.mode == "auto" {
-		start := time.Now()
 		local, cancel := context.WithTimeout(ctx, c.directTimeout)
-		addresses, localOnly, err := c.localAddresses(local, target)
+		addresses, localOnly, dns, err := c.localAddresses(local, target)
 		var conn *net.TCPConn
 		if err == nil {
+			if !localOnly {
+				remaining, _ := local.Deadline()
+				budget := time.Until(remaining)
+				hint = c.hint(target, dns)
+				if hint != nil && hint.hit {
+					logger.Printf("cache=%s proxy=%t", c.cache.mode, hint.row.Proxy)
+					if hint.row.Proxy && c.cache.mode == "adaptive" {
+						budget = min(budget, 50*time.Millisecond)
+					}
+				}
+				// Do not charge local cache I/O against the direct dialing budget.
+				cancel()
+				local, cancel = context.WithTimeout(ctx, budget)
+			}
 			var timer *time.Timer
 			deadline, _ := local.Deadline()
 			// Limit speculative work to the last 75ms, even on slow VPNs.
 			const overlap = 75 * time.Millisecond
 			delay := time.Until(deadline) - overlap
-			if !localOnly && c.proxy.protocol != "ssh" && c.preconnect && delay > 0 {
+			enable := delay > 0
+			if hint != nil && hint.hit {
+				enable = hint.row.Proxy
+				delay = 0
+			}
+			if !localOnly && c.proxy.protocol != "ssh" && c.preconnect && enable {
 				prep, stop := context.WithDeadline(ctx, deadline.Add(c.connectTimeout))
 				defer stop()
 				timer, warm = c.preconnectAfter(prep, delay)
@@ -43,7 +64,7 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 		}
 		cancel()
 		if conn != nil {
-			return conn, "direct", nil
+			return hint.watch(conn, "direct", start), "direct", nil
 		}
 		if localOnly {
 			return nil, "", fmt.Errorf("loopback: %w", err)
@@ -53,28 +74,44 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 	setup, cancel := context.WithTimeout(ctx, c.connectTimeout)
 	defer cancel()
 	logger.Printf("proxy=%s protocol=%s", c.proxy.addr, c.proxy.protocol)
+	var conn tunnel
+	var err error
+	via := "ssh"
 	if c.proxy.protocol == "ssh" {
-		conn, err := c.proxy.jump(setup, target)
-		return conn, "ssh", err
+		conn, err = c.proxy.jump(setup, target)
+	} else {
+		conn, via, err = c.connectHTTP(setup, target, logger, warm)
 	}
-	return c.connectHTTP(setup, target, logger, warm)
+	if err != nil {
+		if hint != nil {
+			done := make(chan struct{})
+			go func() { hint.record("", 0); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(8 * time.Millisecond):
+			}
+		}
+		return nil, via, err
+	}
+	return hint.watch(conn, via, start), via, nil
 }
 
 // Only use the exact IPs selected here. A second lookup could return an
 // address outside the policy, especially with split DNS or a dual-stack host.
-func (c config) localAddresses(ctx context.Context, target string) ([]string, bool, error) {
+func (c config) localAddresses(ctx context.Context, target string) ([]string, bool, string, error) {
 	host, port, _ := net.SplitHostPort(target)
 	name := strings.TrimSuffix(strings.ToLower(host), ".")
 	localOnly := name == "localhost" || strings.HasSuffix(name, ".localhost")
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
-		return nil, localOnly, err
+		return nil, localOnly, "", err
 	}
 	dst, localOnly := c.candidates(ips, port, localOnly)
 	if len(dst) == 0 {
-		return nil, localOnly, errors.New("no eligible local address")
+		return nil, localOnly, "", errors.New("no eligible local address")
 	}
-	return dst, localOnly, nil
+	slices.SortFunc(ips, func(a, b netip.Addr) int { return a.Compare(b) })
+	return dst, localOnly, fmt.Sprint(slices.Compact(ips)), nil
 }
 
 func (c config) candidates(ips []netip.Addr, port string, localOnly bool) ([]string, bool) {

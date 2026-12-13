@@ -142,11 +142,43 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 | 清除当前密文的本机解锁记录 | `ssh-ferry auth lock gsjp` |
 | 重新解锁或首次使用环境中的 `sf1:` 密文 | `ssh-ferry auth unlock gsjp` |
 
+使用 `ssh-ferry setup --from-env gsjp` 可将当前环境中的旧 Base64 直接转成本机密文并保存到指定节点，成功后在当前 shell 执行 `unset PROXY_AUTH PRXOY_AUTH`。普通连接不会修改配置或环境变量。通过 CLI 保存配置时，会自动加密配置内已有的旧 Base64，失败时保留原文件。全局值保持原来的全局作用范围，推荐按节点保存。本机密文依赖本机主密钥，分发给他人请使用 `token`。
+
 认证优先级从高到低为 `PROXY_AUTH`、兼容拼法 `PRXOY_AUTH`、节点 `proxy_auth`、全局 `proxy_auth`、独立保存的本地凭据。旧的 `base64(username:password)` 仍然可用。Base64 本身可直接解码，且全局旧值会发往所选代理。使用 `setup` 时建议清除旧环境变量，按节点保存。环境变量中的 `sf1:` 可以通过 `auth unlock` 首次解锁，后续命令不再询问。
 
 `setup` 将密文保存在 `~/.config/ssh-ferry/config.json`。`auth set/import` 单独写入同一配置目录中的 `credentials/*.enc`。本地密钥与解锁记录位于 `~/.local/share/ssh-ferry/`，密钥文件和新配置均为 `0600`。`XDG_CONFIG_HOME` 和 `XDG_DATA_HOME` 可更改对应根目录。`SSH_FERRY_KEY_FILE` 可指定本机密钥文件，解锁记录随其目录存放。避免将密钥和密文一起同步。已有旧版配置目录时会兼容读取其中的 `ssh-proxy-wrapper/config.json`。
 
 自动化可以使用 `auth token --password-stdin --code-file FILE --user alice gsjp` 和 `setup --token-stdin --code-file FILE gsjp`。口令文件应为 `0600` 的单行文件，口令与密文分开交付。普通登录不会从 SSH 数据流读取任何口令。
+
+## 自动选路缓存
+
+默认使用 `safe`。仅在自动模式下，对解析出允许直连的非回环地址的目标生效。强制模式、`check` 和 `--check` 都不读写路由记录。缓存不会跳过 DNS、地址策略、TLS 验证或 OpenSSH 主机密钥校验。
+
+| 模式 | 直连与中转 |
+| --- | --- |
+| `safe` | 保留完整直连预算。上次直连成功时推迟代理握手至直连失败。两分钟内连续三次直连失败且中转收到 SSH 版本行后，允许立即预连接代理。 |
+| `adaptive` | 命中上述中转偏好时，把解析后的剩余直连时间限制在 50 ms 内。慢速内网可能提前走中转，代理届时会收到目标地址。 |
+| `off` | 完全绕过缓存，按原有时序连接。 |
+
+`--preconnect=false` 始终禁止预连接。预连接只握手，不发送凭据或目标。缓存仅观察服务端 SSH 版本行，不读取登录结果。版本行证明服务端有响应，身份仍由 OpenSSH 验证。转发开始后不会自动重连。
+
+```sh
+ssh-ferry --cache adaptive HOST PORT
+ssh-ferry --no-cache HOST PORT
+ssh-ferry cache                         # 仅显示统计
+ssh-ferry cache prune                   # 清理过期和超限记录
+ssh-ferry cache clear HOST PORT         # 所有网络下的该目标
+ssh-ferry cache clear HOST              # 该主机所有端口
+ssh-ferry cache clear                   # 清空记录
+ssh-ferry cache reset                   # 清空并轮换缓存密钥，不影响代理凭据
+```
+
+清除时使用 OpenSSH 传入的实际主机名或 IP（`%h`），端口为 `%p`。命令行 `--cache` 优先于 `SSH_FERRY_CACHE` 和 JSON 的 `cache.mode`。另可配置 `cache.direct_ttl`（默认 15m）、`cache.proxy_ttl`（5m）和 `cache.max_entries`（1–256，默认 256）。
+
+- 同一主机、端口、网络只保留一条。网络指纹取自本机活动接口、地址和 IPv4 网关。无法识别时跳过缓存。不同网络可能有相同特征，指纹不作为安全边界。DNS 地址集、代理端点、协议或直连网段变化后旧偏好不再命中。
+- 普通命中不延长验证时间，初次采样后每十次重新完整探测。每次记录连接时清理过期项，每个目标最多保留三个网络，再按最近使用时间淘汰。文件上限 128 KiB。锁冲突、读超时或权限异常时跳过缓存，损坏的密文在下次成功记录时重建。
+- 使用独立随机密钥和 HKDF-SHA256 派生 HMAC 索引与 AES-256-GCM 加密密钥。缓存只保存摘要、路径和统计，不存主机明文、DNS 原始结果或凭据。能同时读取密钥及文件的本机用户仍能解密。
+- 密钥位于 `~/.config/ssh-ferry/cache.key`，支持 `XDG_CONFIG_HOME`。数据位于系统缓存目录的 `ssh-ferry/routes.enc`（macOS 通常是 `~/Library/Caches`，Linux 通常是 `~/.cache`），可用 `XDG_CACHE_HOME` 覆盖。文件权限为 0600。
 
 ## 高级配置
 

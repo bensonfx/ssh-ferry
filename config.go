@@ -20,12 +20,14 @@ import (
 const defaultDirectTimeout = 150 * time.Millisecond
 
 type options struct {
+	cache                                string
 	config, mode, protocol               string
 	directTimeout, connectTimeout, delay string
 	debug, preconnect                    *bool
 }
 
 type fileConfig struct {
+	Cache          cacheConfig          `json:"cache,omitzero"`
 	ProxyAuth      string               `json:"proxy_auth,omitempty"`
 	Mode           string               `json:"mode,omitempty"`
 	PreviousProxy  string               `json:"previous_proxy,omitempty"`
@@ -51,9 +53,11 @@ type proxySpec struct {
 type endpoint struct {
 	proxySpec
 	protocol, addr, user string
+	globalAuth           bool
 }
 
 type config struct {
+	cache                                cachePolicy
 	mode                                 string
 	proxy                                endpoint
 	directTimeout, connectTimeout, delay time.Duration
@@ -135,6 +139,10 @@ func loadConfig(o options, proxy string) (c config, err error) {
 }
 
 func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
+	c.cache, err = f.Cache.policy(o.cache)
+	if err != nil {
+		return c, err
+	}
 	c.mode = cmp.Or(o.mode, os.Getenv("SSH_PROXY_MODE"), f.Mode, "auto")
 	if c.mode != "auto" && c.mode != "proxy" && c.mode != "direct" {
 		return c, fmt.Errorf("invalid mode %q", c.mode)
@@ -181,8 +189,10 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 	}
 	key := cmp.Or(proxy, os.Getenv("SSH_PROXY_SERVER"), f.DefaultProxy, "ecsbj")
 	spec := f.proxySpec(key)
+	global := spec.ProxyAuth == "" && f.ProxyAuth != ""
 	spec.ProxyAuth = cmp.Or(spec.ProxyAuth, f.ProxyAuth)
 	c.proxy, err = parseEndpoint(spec, cmp.Or(o.protocol, os.Getenv("SSH_PROXY_PROTOCOL")))
+	c.proxy.globalAuth = global
 	return
 }
 
