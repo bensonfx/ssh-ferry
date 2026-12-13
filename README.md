@@ -6,10 +6,10 @@
 
 在 Debian、Ubuntu 上选择 `linux`，在 macOS 上选择 `darwin`。`arm64` 对应 Apple Silicon 和 ARM64 Linux，`amd64` 对应 Intel Mac 和 x86-64 Linux。下载后用同一版本的 `SHA256SUMS` 校验所选文件，并赋予执行权限。运行时使用系统提供的信任库，无需 Go、Python、socat、proxytunnel 或 OpenSSL 命令。
 
-也可以在源码目录使用 Go 1.26 或更新版本编译。`make` 只写入当前目录，会创建 `ssh-ferry` 和旧名称兼容链接 `ssh-proxy-wrapper`。
+从源码编译需要 Go 1.26 或更新版本、Bash 和 Make。直接运行 `./make.bash` 会在项目目录生成本机可执行文件 `ssh-ferry` 和旧命令的兼容链接 `ssh-proxy-wrapper`。
 
 ```sh
-make
+./make.bash
 ./ssh-ferry --version
 mkdir -p "$HOME/.local/bin"
 install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
@@ -161,13 +161,15 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 ## 测试与发布
 
 ```sh
-make test
-make race
-make openssh-test
-make bench
-make release
+./make.bash test
+./make.bash race
+./make.bash openssh-test
+./make.bash bench
+./make.bash release
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
+
+脚本和 CI 共用 Makefile 中的构建参数。默认版本为 `dev`，可通过 `VERSION=v0.2.0 ./make.bash release` 指定版本。发布构建启用 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 和链接选项 `-s -w`。四个平台的二进制和校验清单都写入 `dist/`。脚本不会创建标签或上传文件。
 
 常规测试使用本地回环服务、临时证书和临时密钥。`make openssh-test` 额外调用系统 OpenSSH 客户端和本地测试服务。`make bench` 比较回环建连耗时，实际线路的协议选择应结合端到端测试。
 
