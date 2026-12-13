@@ -37,6 +37,16 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		port = err == nil
 	}
 	if !port {
+		switch {
+		case args[0] == "help" && len(args) == 2 && args[1] == "options":
+			args = []string{"--help"}
+		case args[0] == "help" && len(args) == 2:
+			return showHelp(out, args[1])
+		case len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h"):
+			return showHelp(out, "")
+		case len(args) == 2 && (args[1] == "--help" || args[1] == "-h"):
+			return showHelp(out, args[0])
+		}
 		switch args[0] {
 		case "cache":
 			return cacheCommand(args[1:], out)
@@ -52,7 +62,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		case "list", "status", "add":
 			return configure(append([]string{"proxy"}, args...), in, out, stderr)
 		case "help":
-			args = []string{"--help"}
+			return errors.New("usage: ssh-ferry help [topic]")
 		case "version":
 			args = []string{"--version"}
 		default:
@@ -63,38 +73,33 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	}
 	var o options
 	fs := flag.NewFlagSet("ssh-ferry", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, `ssh-ferry  HOST PORT [PROXY]              OpenSSH ProxyCommand
-
-  ssh-ferry list [--json]                List numbered proxies (* default)
-  ssh-ferry status [--json]              Show effective routing settings
-  ssh-ferry cache [prune|clear|reset]    Manage encrypted route hints
-  ssh-ferry check HOST [PORT [PROXY]]    Test a proxy tunnel (default port 22)
-  ssh-ferry NAME | NUMBER | -            Select a saved proxy or go back
-  ssh-ferry setup [NAME] [PROXY]         Save credentials and select a proxy
-  ssh-ferry add NAME URL                 Save a proxy without selecting it
-  ssh-ferry token USER [PROXY]           Create an encrypted credential
-  ssh-ferry auth --help                  Other credential commands
-  ssh-ferry proxy --help                 Other proxy commands
-  ssh-ferry version                      Show build and platform
-
-Use ferry://HOST[:PORT] to race HTTP/3 and TLS handshakes.
-Connection options (put before HOST):`)
-		fs.PrintDefaults()
+	if len(args) == 1 && args[0] == "--help" {
+		fs.SetOutput(out)
+	} else {
+		fs.SetOutput(stderr)
 	}
-	fs.StringVar(&o.config, "config", "", "path to config.json")
-	fs.StringVar(&o.mode, "mode", "", "auto, direct or proxy")
-	fs.StringVar(&o.protocol, "protocol", "", "ferry, https, h2, h3 or ssh")
-	fs.StringVar(&o.directTimeout, "direct-timeout", "", "auto direct budget (default "+defaultDirectTimeout.String()+")")
-	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "proxy or forced direct budget (default 10s)")
-	fs.StringVar(&o.delay, "fallback-delay", "", "delay before TLS races QUIC (default 200ms)")
-	fs.StringVar(&o.cache, "cache", "", "route cache: safe (default), adaptive or off")
-	noCache := fs.Bool("no-cache", false, "bypass route cache for this connection")
-	check := fs.Bool("check", false, "connect and close without relaying data")
-	preconnect := fs.Bool("preconnect", true, "overlap proxy handshake with slow auto direct attempts")
-	debug := fs.Bool("debug", false, "log connection decisions to stderr")
-	showVersion := fs.Bool("version", false, "show version")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "ssh-ferry [选项] HOST PORT [代理]    查看示例请运行 ssh-ferry help")
+		fs.VisitAll(func(f *flag.Flag) {
+			name := "--" + f.Name
+			if _, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok {
+				name += " VALUE"
+			}
+			fmt.Fprintf(fs.Output(), "  %-26s %s\n", name, f.Usage)
+		})
+	}
+	fs.StringVar(&o.config, "config", "", "指定 config.json 的路径")
+	fs.StringVar(&o.mode, "mode", "", "auto（默认）、direct 或 proxy")
+	fs.StringVar(&o.protocol, "protocol", "", "ferry、https、h2、h3 或 ssh")
+	fs.StringVar(&o.directTimeout, "direct-timeout", "", "自动直连预算（默认 "+defaultDirectTimeout.String()+"）")
+	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "强制直连或代理建连超时（默认 10s）")
+	fs.StringVar(&o.delay, "fallback-delay", "", "ferry 模式下 TLS 加入竞速的延迟（默认 200ms）")
+	fs.StringVar(&o.cache, "cache", "", "safe（默认）、adaptive 或 off")
+	noCache := fs.Bool("no-cache", false, "本次连接绕过缓存")
+	check := fs.Bool("check", false, "按当前策略测试连接后关闭")
+	preconnect := fs.Bool("preconnect", true, "允许提前代理握手，用 --preconnect=false 关闭")
+	debug := fs.Bool("debug", false, "在 stderr 显示选路与耗时")
+	showVersion := fs.Bool("version", false, "显示版本和平台")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil

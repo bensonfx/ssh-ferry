@@ -25,6 +25,15 @@ func TestOpenSSH(t *testing.T) {
 	if os.Getenv("SSH_FERRY_OPENSSH_TEST") != "1" {
 		t.Skip("make openssh-test enables this test")
 	}
+	for _, tc := range []struct{ name, command string }{
+		{"default", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p`},
+		{"explicit-proxy", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p gsjp`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testOpenSSHCommand(t, tc.command) })
+	}
+}
+
+func testOpenSSHCommand(t *testing.T, command string) {
 	isolated(t)
 	bin, err := filepath.Abs("./ssh-ferry")
 	if err != nil {
@@ -95,7 +104,7 @@ func TestOpenSSH(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "IdentityAgent=none",
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-		"-o", fmt.Sprintf("UserKnownHostsFile=%q", hosts), "-o", `ProxyCommand="$SSH_FERRY_TEST_BIN" %h %p`,
+		"-o", fmt.Sprintf("UserKnownHostsFile=%q", hosts), "-o", command,
 		"-i", id, "-p", port, "localtest@127.0.0.1", "test")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

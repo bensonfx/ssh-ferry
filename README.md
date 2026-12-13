@@ -4,28 +4,93 @@
 
 ## 快速开始
 
-在 Debian、Ubuntu 上选择 `linux`，在 macOS 上选择 `darwin`。`arm64` 对应 Apple Silicon 和 ARM64 Linux，`amd64` 对应 Intel Mac 和 x86-64 Linux。下载后用同一版本的 `SHA256SUMS` 校验所选文件，并赋予执行权限。运行时使用系统提供的信任库，无需 Go、Python、socat、proxytunnel 或 OpenSSL 命令。
+### 1. 下载安装包
 
-从源码编译需要 Go 1.26 或更新版本、Bash 和 Make。直接运行 `./make.bash` 会在项目目录生成本机可执行文件 `ssh-ferry` 和旧命令的兼容链接 `ssh-proxy-wrapper`。
+打开 [最新 Release](https://github.com/bensonfx/ssh-ferry/releases/latest)，下载对应的 `.tar.gz` 和同页的 `SHA256SUMS`。每个压缩包都有可执行文件 `ssh-ferry`、本指南和 `config.example.json`。已安装的用户也可以只下载同名的无后缀二进制。GitHub 自动生成的 Source code 是源码。
+
+| 系统 | `uname -m` | 压缩包 |
+| --- | --- | --- |
+| macOS（Apple Silicon） | arm64 | `ssh-ferry-darwin-arm64.tar.gz` |
+| macOS（Intel） | x86_64 | `ssh-ferry-darwin-amd64.tar.gz` |
+| Debian / Ubuntu | x86_64 | `ssh-ferry-linux-amd64.tar.gz` |
+| Debian / Ubuntu | aarch64 | `ssh-ferry-linux-arm64.tar.gz` |
+
+在下载目录中执行。将第一行改成表中对应的文件名。Linux 上没有 `shasum` 时可将 `shasum -a 256` 换成 `sha256sum`。
 
 ```sh
-./make.bash
-./ssh-ferry --version
-mkdir -p "$HOME/.local/bin"
-install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+pkg=ssh-ferry-darwin-arm64.tar.gz
+awk -v file="$pkg" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "$pkg" &&
+  cd "${pkg%.tar.gz}"
 ```
 
-收到代理凭据后，运行 `ssh-ferry setup`，按提示选择节点并粘贴凭据。程序会隐藏敏感输入并保存设置。如果你负责给别人生成凭据，参见[给其他人生成凭据](#给其他人生成凭据)。
+看到 `OK` 后，在解压出来的目录中安装。已经解压的用户也可以从这里开始。
 
-先针对一台主机试用。下面的示例假设 `ssh-ferry` 在 PATH 中。若从图形客户端启动 SSH，建议在 `ProxyCommand` 中使用绝对路径。
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+export PATH="$HOME/.local/bin:$PATH"
+ssh-ferry help
+```
+
+要让后续终端也能找到命令，将上面的 `export` 加入 `~/.zshrc` 或 `~/.bashrc`。图形客户端可在 ProxyCommand 中使用可执行文件的绝对路径。程序使用系统信任库，运行时无需安装 Go、Python 或额外代理工具。
+
+### 2. 选择代理并保存凭据
+
+```sh
+ssh-ferry setup
+ssh-ferry status
+```
+
+按提示选择管理员提供的节点，粘贴凭据并输入解锁口令。输入隐藏，保存后无需手改 JSON。自建代理可用 `ssh-ferry setup work ferry://proxy.example.com:443`。已有旧环境变量可用 `ssh-ferry setup --from-env gsjp`，把 `gsjp` 换成对应节点，成功后执行 `unset PROXY_AUTH PRXOY_AUTH`。管理员参见[给其他人生成凭据](#给其他人生成凭据)。
+
+### 3. 验证连接并配置 SSH
+
+将 `10.20.0.8`、端口和用户名换成自己的。第一条测试自动选路，第二条强制测试代理，第三条实际登录。检查显示 `via=direct` 代表直连，`via=https`、`h2`、`h3` 或 `ssh` 代表中转。
+
+```sh
+ssh-ferry --check 10.20.0.8 22
+ssh-ferry check 10.20.0.8
+ssh -o 'ProxyCommand=ssh-ferry %h %p' alice@10.20.0.8
+```
+
+将以下内容加入 `~/.ssh/config`，之后使用 `ssh office`。已有 Host 配置只需添加或替换对应的 ProxyCommand 行。保留 `%h` 和 `%p`，OpenSSH 会自动传入实际主机和端口。
 
 ```sshconfig
 Host office
     HostName 10.20.0.8
+    Port 22
+    User alice
     ProxyCommand ssh-ferry %h %p
 ```
 
-原有 `ssh-proxy-wrapper %h %p [别名或代理地址]` 参数可以直接沿用。安装新命令不会自动替换旧脚本。可以先用 `ssh -o 'ProxyCommand=ssh-ferry %h %p gsjp' office` 做单次验证。
+### 为不同主机指定代理
+
+兼容旧的三参数写法。迁移时只需将原来的 `ssh-proxy-wrapper` 换成 `ssh-ferry`，保留 `%h %p gsjp` 即可。安装不会覆盖旧脚本。每个 Host 选择下面一行，选项都放在 `%h` 之前。
+
+| 需求 | 写入 ~/.ssh/config 的一行 |
+| --- | --- |
+| 使用默认节点，跟随 `ssh-ferry gsjp` 等切换操作 | `ProxyCommand ssh-ferry %h %p` |
+| 保留自动选路，需要中转时固定用 gsjp | `ProxyCommand ssh-ferry %h %p gsjp` |
+| 无论全局模式如何都优先直连，失败后用 gsjp | `ProxyCommand ssh-ferry --mode auto %h %p gsjp` |
+| 强制经 gsjp 中转 | `ProxyCommand ssh-ferry --mode proxy %h %p gsjp` |
+| 始终经当前默认节点中转 | `ProxyCommand ssh-ferry --mode proxy %h %p` |
+| 仅直连，失败即停止 | `ProxyCommand ssh-ferry --mode direct %h %p` |
+| 直接指定自建代理 | `ProxyCommand ssh-ferry %h %p ferry://proxy.example.com:443` |
+
+第三个参数只指定代理节点，覆盖 `SSH_PROXY_SERVER` 和默认节点。是否允许直连由 `--mode`、`SSH_PROXY_MODE` 或配置文件决定，默认 `auto`。临时指定节点无需改配置，可用 `ssh -o 'ProxyCommand=ssh-ferry %h %p gsjp' office`。
+
+### 随时查看内置说明
+
+```sh
+ssh-ferry help             # 快速开始和可复制的 SSH 配置
+ssh-ferry help setup       # 设置节点、导入旧凭据
+ssh-ferry help auth        # 生成和分发凭据
+ssh-ferry help proxy       # 管理节点、选择协议
+ssh-ferry help check       # 连通性和故障排查
+ssh-ferry help cache       # 缓存策略、清理和密钥轮换
+ssh-ferry help options     # 连接选项和默认值
+```
 
 ## 常用命令
 
@@ -58,7 +123,7 @@ ssh-ferry [选项] HOST PORT [中转别名 | HOST:PORT | URL]
 
 自动直连和 HTTP 代理握手采用 Happy Eyeballs 式调度。解析结果去重后，从首选地址族开始交替尝试 IPv6 和 IPv4，保留同族内的原顺序。下一次尝试最多等 100 ms，失败则立即补位，每种传输最多并发 4 个地址。`ferry://` 的 QUIC 和 TCP/TLS 共用一次代理地址解析。
 
-默认开启代理预连接。非回环目标解析完成且剩余直连预算超过 75 ms 时，如果进入最后 75 ms 仍未连上，就提前与 HTTP 代理握手。直连成功会关闭预连接。代理可能看到客户端 IP 和握手时间，只有直连失败才会发送目标和认证。使用 `--preconnect=false` 或在 JSON 设置 `"preconnect": false` 可关闭。强制直连和 SSH 跳板不做预连接。
+默认开启代理预连接。未命中选路缓存时，非回环目标解析完成且剩余直连预算超过 75 ms 时，如果进入最后 75 ms 仍未连上，就提前与 HTTP 代理握手。直连成功会关闭预连接。代理可能看到客户端 IP 和握手时间，只有直连失败才会发送目标和认证。使用 `--preconnect=false` 或在 JSON 设置 `"preconnect": false` 可关闭。强制直连和 SSH 跳板不做预连接。
 
 确定始终需要中转的主机可以设置 `ProxyCommand ssh-ferry --mode proxy %h %p`，省去本地解析和直连尝试。慢速 VPN 或 DNS 需要更多时间时，使用 `--direct-timeout 800ms` 增加预算。
 
@@ -194,10 +259,13 @@ ssh-ferry cache reset                   # 清空并轮换缓存密钥，不影�
 | `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，限制强制直连或中转建连，不限制已建立的会话 |
 | `--preconnect` | JSON 的 `preconnect` | `true`，自动模式允许提前握手 |
 | `--fallback-delay` | `SSH_PROXY_FALLBACK_DELAY` | `200ms` |
+| `--cache` | `SSH_FERRY_CACHE` | `safe`、`adaptive`、`off`，单次绕过用 `--no-cache` |
 | `--debug` | `SSH_PROXY_DEBUG` | 默认关闭，设为 `1` 打开 |
 | JSON 的 `direct_cidrs` | `SSH_PROXY_DIRECT_CIDRS` | 额外允许直连的网段，以逗号分隔，例如 `100.64.0.0/10` |
 
-## 测试与发布
+## 从源码编译、测试与发布
+
+在[源码仓库](https://github.com/bensonfx/ssh-ferry)中使用 Go 1.26 或更新版本、Bash 和 Make。运行 `./make.bash` 生成本机可执行文件 `ssh-ferry` 和兼容链接 `ssh-proxy-wrapper`。
 
 ```sh
 ./make.bash test
@@ -208,8 +276,8 @@ ssh-ferry cache reset                   # 清空并轮换缓存密钥，不影�
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-脚本和 CI 共用 Makefile 中的构建参数。默认版本为 `dev`，可通过 `VERSION=v0.2.0 ./make.bash release` 指定版本。发布构建启用 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 和链接选项 `-s -w`。四个平台的二进制和校验清单都写入 `dist/`。脚本不会创建标签或上传文件。
+脚本和 CI 共用 Makefile 中的构建参数。默认版本为 `dev`，可通过 `VERSION=v0.2.0 ./make.bash release` 指定版本。发布构建启用 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 和链接选项 `-s -w`。四个平台的二进制、压缩包、指南、示例配置和校验清单都写入 `dist/`。脚本不会创建标签或上传文件。
 
 常规测试使用本地回环服务、临时证书和临时密钥。`make openssh-test` 额外调用系统 OpenSSH 客户端和本地测试服务。`make bench` 比较回环建连耗时，实际线路的协议选择应结合端到端测试。
 
-[GitHub Actions](.github/workflows/ci.yml) 在推送分支、PR 和手动触发时执行 macOS、Ubuntu 测试及四平台构建。推送 `v1.2.3` 形式的版本标签，验证通过后会自动创建 GitHub Release，附上四个二进制和 `SHA256SUMS`。带后缀的标签如 `v1.2.3-rc.1` 发布为预发行版。工作流只发布到 GitHub，不登录或更新任何服务器。
+[GitHub Actions](https://github.com/bensonfx/ssh-ferry/blob/main/.github/workflows/ci.yml) 在推送分支、PR 和手动触发时执行 macOS、Ubuntu 测试及四平台构建。推送 `v1.2.3` 形式的版本标签，验证通过后会自动创建 GitHub Release，附上四个二进制、四个使用指南压缩包、README、示例配置和 `SHA256SUMS`。带后缀的标签如 `v1.2.3-rc.1` 发布为预发行版。工作流只发布到 GitHub，不登录或更新任何服务器。

@@ -57,6 +57,16 @@ jobs:
           fi
           VERSION="$version" ./make.bash release
           (cd dist && sha256sum -c SHA256SUMS)
+          for archive in dist/*.tar.gz; do
+            tar -xzf "$archive" -C "$RUNNER_TEMP"
+            binary="${archive%.tar.gz}"
+            dir="$RUNNER_TEMP/${binary##*/}"
+            test -x "$dir/ssh-ferry"
+            cmp "$dir/ssh-ferry" "$binary"
+            cmp "$dir/README.md" README.md
+            cmp "$dir/config.example.json" config.example.json
+          done
+          "$RUNNER_TEMP/ssh-ferry-linux-amd64/ssh-ferry" help
           ./dist/ssh-ferry-linux-amd64 --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -83,5 +93,26 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           args=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+          cat > "$RUNNER_TEMP/guide.md" <<'EOF'
+          ## 快速开始
+
+          请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
+
+          - macOS 选 darwin，Apple Silicon 选 arm64，Intel 选 amd64。
+          - Debian / Ubuntu 选 linux，x86_64 选 amd64，aarch64 选 arm64。
+
+          解压后进入对应目录，运行以下命令。
+
+          ```sh
+          mkdir -p "$HOME/.local/bin"
+          install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+          export PATH="$HOME/.local/bin:$PATH"
+          ssh-ferry help
+          ssh-ferry setup
+          ```
+
+          在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help check` 查看测试方法，`ssh-ferry help cache` 查看加密缓存设置。已有旧凭据可用 `ssh-ferry setup --from-env` 导入当前默认节点。
+          EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes "${args[@]}" dist/ssh-ferry-* dist/SHA256SUMS
+            --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/guide.md" "${args[@]}" \
+            dist/ssh-ferry-* dist/README.md dist/config.example.json dist/SHA256SUMS

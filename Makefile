@@ -4,6 +4,8 @@ BUILD = $(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(
 PLATFORMS = darwin-arm64 darwin-amd64 linux-arm64 linux-amd64
 BINARIES = $(addprefix dist/ssh-ferry-,$(PLATFORMS))
 
+ASSETS = $(BINARIES) $(addsuffix .tar.gz,$(BINARIES)) dist/README.md dist/config.example.json
+
 .PHONY: all test race bench release clean
 all:
 	CGO_ENABLED=0 $(BUILD) -o ssh-ferry .
@@ -20,7 +22,9 @@ bench:
 	$(GO) test -run '^$$' -bench . -benchmem ./...
 
 release: $(BINARIES)
-	cd dist && shasum -a 256 $(notdir $(BINARIES)) > SHA256SUMS
+	$(GO) run ./internal/bundle $(BINARIES)
+	cp README.md config.example.json dist/
+	cd dist && shasum -a 256 $(notdir $(ASSETS)) > SHA256SUMS
 
 .PHONY: FORCE
 FORCE:
@@ -30,7 +34,7 @@ dist/ssh-ferry-%: FORCE
 	GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) CGO_ENABLED=0 $(BUILD) -o $@ .
 
 clean:
-	rm -f ssh-ferry ssh-proxy-wrapper $(BINARIES) dist/SHA256SUMS
+	rm -f ssh-ferry ssh-proxy-wrapper $(ASSETS) dist/SHA256SUMS
 
 .PHONY: openssh-test
 openssh-test: all

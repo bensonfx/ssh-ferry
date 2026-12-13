@@ -8,7 +8,7 @@ usage() {
 Usage: ./make.bash [build|release|test|race|openssh-test|bench|clean]
 
   ./make.bash                 Build ./ssh-ferry for this machine
-  ./make.bash release         Build all four binaries and dist/SHA256SUMS
+  ./make.bash release         Build four binaries, archives, guides and checksums in dist/
   VERSION=v0.2.0 ./make.bash  Override the version (default: dev)
 HELP
 }
