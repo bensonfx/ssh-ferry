@@ -33,7 +33,7 @@ func TestLegacy(t *testing.T) {
 	isolated(t)
 	for alias, addr := range map[string]string{"": "101.200.13.198:443", "ecsbj": "101.200.13.198:443", "gsjp": "jp.globalstaros.com:443", "gssg": "sg.globalstaros.com:443", "test.local:81": "test.local:81"} {
 		c, err := loadConfig(options{}, alias)
-		if err != nil || c.proxy.addr != addr || c.mode != "auto" || c.proxy.protocol != "https" || c.directTimeout != 800*time.Millisecond || c.delay != 200*time.Millisecond {
+		if err != nil || c.proxy.addr != addr || c.mode != "auto" || c.proxy.protocol != "https" || c.directTimeout != 150*time.Millisecond || c.delay != 200*time.Millisecond {
 			t.Errorf("alias %q: %+v %v", alias, c, err)
 		}
 	}

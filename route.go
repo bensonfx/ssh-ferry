@@ -92,6 +92,12 @@ func tcp(ctx context.Context, addr string) (*net.TCPConn, error) {
 	return conn.(*net.TCPConn), nil
 }
 
+// Reserve time for the later addresses, including the last dial. Cap
+// parallelism separately so large DNS answers cannot fan out unchecked.
+func candidateDelay(remaining time.Duration, count int) time.Duration {
+	return min(100*time.Millisecond, max(0, remaining/time.Duration(count+1)))
+}
+
 // Stagger candidates to avoid a slow first IP consuming the entire budget.
 // An unbuffered handoff leaves ownership of late connections with the dialer.
 func dialCandidates(ctx context.Context, addresses []string) (*net.TCPConn, error) {
@@ -127,8 +133,12 @@ func dialCandidates(ctx context.Context, addresses []string) (*net.TCPConn, erro
 					}
 				}
 			}()
-			if len(addresses) > 0 {
-				timer.Reset(100 * time.Millisecond)
+			if len(addresses) > 0 && active < 4 {
+				delay := 100 * time.Millisecond
+				if deadline, ok := ctx.Deadline(); ok {
+					delay = candidateDelay(time.Until(deadline), len(addresses)+1)
+				}
+				timer.Reset(delay)
 			}
 		case r := <-done:
 			active--

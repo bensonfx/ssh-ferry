@@ -118,3 +118,21 @@ func BenchmarkDirectSetup(b *testing.B) {
 		conn.Close()
 	}
 }
+
+func TestCandidateDelay(t *testing.T) {
+	for _, tc := range []struct {
+		budget time.Duration
+		count  int
+		want   time.Duration
+	}{
+		{150 * time.Millisecond, 2, 50 * time.Millisecond},
+		{90 * time.Millisecond, 2, 30 * time.Millisecond},
+		{150 * time.Millisecond, 4, 30 * time.Millisecond},
+		{time.Second, 2, 100 * time.Millisecond},
+		{-time.Millisecond, 2, 0},
+	} {
+		if got := candidateDelay(tc.budget, tc.count); got != tc.want {
+			t.Errorf("candidateDelay(%s, %d) = %s, want %s", tc.budget, tc.count, got, tc.want)
+		}
+	}
+}

@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+const defaultDirectTimeout = 150 * time.Millisecond
+
 type options struct {
 	config, mode, protocol               string
 	directTimeout, connectTimeout, delay string
@@ -144,7 +146,7 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 			return
 		}
 	}
-	c.directTimeout, err = duration(cmp.Or(o.directTimeout, os.Getenv("SSH_PROXY_TIMEOUT"), f.DirectTimeout, "800ms"), false)
+	c.directTimeout, err = duration(cmp.Or(o.directTimeout, os.Getenv("SSH_PROXY_TIMEOUT"), f.DirectTimeout, defaultDirectTimeout.String()), false)
 	if err != nil {
 		return
 	}

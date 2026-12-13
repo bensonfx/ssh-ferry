@@ -1,7 +1,7 @@
 {
   "mode": "auto",
   "default_proxy": "ecsbj",
-  "direct_timeout": "800ms",
+  "direct_timeout": "150ms",
   "connect_timeout": "10s",
   "fallback_delay": "200ms",
   "direct_cidrs": [],

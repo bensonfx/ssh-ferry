@@ -54,7 +54,9 @@ ssh-ferry [选项] HOST PORT [中转别名 | HOST:PORT | URL]
 | `--mode direct` | 强制直连，不使用中转。 |
 | `--mode proxy` | 强制中转，原样传递目标主机名，跳过本地目标解析。 |
 
-自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 800 ms 预算内。候选地址交错尝试，首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 150 ms 预算内。候选地址按剩余预算交错尝试，首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+
+确定始终需要中转的主机可以设置 `ProxyCommand ssh-ferry --mode proxy %h %p`，省去本地解析和直连尝试。慢速 VPN 或 DNS 需要更多时间时，使用 `--direct-timeout 800ms` 增加预算。
 
 TCP 成功只能说明端口可达。不同网络可能复用相同的内网地址，请保留 OpenSSH 主机密钥校验。已开始转发的会话不会自动重连或换路。
 
@@ -152,7 +154,7 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 | `--mode` | `SSH_PROXY_MODE` | `auto`、`direct`、`proxy` |
 | 第三个位置参数 | `SSH_PROXY_SERVER` | `ecsbj` 或已设置的默认节点 |
 | `--protocol` | `SSH_PROXY_PROTOCOL` | 覆盖节点的传输协议 |
-| `--direct-timeout` | `SSH_PROXY_TIMEOUT` | `800ms`，也接受 `0.8` 秒 |
+| `--direct-timeout` | `SSH_PROXY_TIMEOUT` | `150ms`，也接受 `0.15` 秒 |
 | `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，限制强制直连或中转建连，不限制已建立的会话 |
 | `--fallback-delay` | `SSH_PROXY_FALLBACK_DELAY` | `200ms` |
 | `--debug` | `SSH_PROXY_DEBUG` | 默认关闭，设为 `1` 打开 |
