@@ -54,7 +54,11 @@ ssh-ferry [选项] HOST PORT [中转别名 | HOST:PORT | URL]
 | `--mode direct` | 强制直连，不使用中转。 |
 | `--mode proxy` | 强制中转，原样传递目标主机名，跳过本地目标解析。 |
 
-自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 150 ms 预算内。候选地址按剩余预算交错尝试，首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 150 ms 预算内。首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+
+自动直连和 HTTP 代理握手采用 Happy Eyeballs 式调度。解析结果去重后，从首选地址族开始交替尝试 IPv6 和 IPv4，保留同族内的原顺序。下一次尝试最多等 100 ms，失败则立即补位，每种传输最多并发 4 个地址。`ferry://` 的 QUIC 和 TCP/TLS 共用一次代理地址解析。
+
+默认开启代理预连接。非回环目标解析完成且剩余直连预算超过 75 ms 时，如果进入最后 75 ms 仍未连上，就提前与 HTTP 代理握手。直连成功会关闭预连接。代理可能看到客户端 IP 和握手时间，只有直连失败才会发送目标和认证。使用 `--preconnect=false` 或在 JSON 设置 `"preconnect": false` 可关闭。强制直连和 SSH 跳板不做预连接。
 
 确定始终需要中转的主机可以设置 `ProxyCommand ssh-ferry --mode proxy %h %p`，省去本地解析和直连尝试。慢速 VPN 或 DNS 需要更多时间时，使用 `--direct-timeout 800ms` 增加预算。
 
@@ -156,6 +160,7 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 | `--protocol` | `SSH_PROXY_PROTOCOL` | 覆盖节点的传输协议 |
 | `--direct-timeout` | `SSH_PROXY_TIMEOUT` | `150ms`，也接受 `0.15` 秒 |
 | `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，限制强制直连或中转建连，不限制已建立的会话 |
+| `--preconnect` | JSON 的 `preconnect` | `true`，自动模式允许提前握手 |
 | `--fallback-delay` | `SSH_PROXY_FALLBACK_DELAY` | `200ms` |
 | `--debug` | `SSH_PROXY_DEBUG` | 默认关闭，设为 `1` 打开 |
 | JSON 的 `direct_cidrs` | `SSH_PROXY_DIRECT_CIDRS` | 额外允许直连的网段，以逗号分隔，例如 `100.64.0.0/10` |

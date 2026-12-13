@@ -22,7 +22,7 @@ const defaultDirectTimeout = 150 * time.Millisecond
 type options struct {
 	config, mode, protocol               string
 	directTimeout, connectTimeout, delay string
-	debug                                *bool
+	debug, preconnect                    *bool
 }
 
 type fileConfig struct {
@@ -34,6 +34,7 @@ type fileConfig struct {
 	ConnectTimeout string               `json:"connect_timeout,omitempty"`
 	FallbackDelay  string               `json:"fallback_delay,omitempty"`
 	DirectCIDRs    []string             `json:"direct_cidrs,omitempty"`
+	Preconnect     *bool                `json:"preconnect,omitempty"`
 	Debug          bool                 `json:"debug,omitempty"`
 	Proxies        map[string]proxySpec `json:"proxies,omitempty"`
 }
@@ -57,7 +58,7 @@ type config struct {
 	proxy                                endpoint
 	directTimeout, connectTimeout, delay time.Duration
 	cidrs                                []netip.Prefix
-	debug                                bool
+	debug, preconnect                    bool
 }
 
 func expand(path string) (string, error) {
@@ -137,6 +138,13 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 	c.mode = cmp.Or(o.mode, os.Getenv("SSH_PROXY_MODE"), f.Mode, "auto")
 	if c.mode != "auto" && c.mode != "proxy" && c.mode != "direct" {
 		return c, fmt.Errorf("invalid mode %q", c.mode)
+	}
+	c.preconnect = true
+	if f.Preconnect != nil {
+		c.preconnect = *f.Preconnect
+	}
+	if o.preconnect != nil {
+		c.preconnect = *o.preconnect
 	}
 	c.debug = f.Debug
 	if o.debug != nil {

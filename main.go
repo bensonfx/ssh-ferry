@@ -87,6 +87,7 @@ Connection options (put before HOST):`)
 	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "proxy or forced direct budget (default 10s)")
 	fs.StringVar(&o.delay, "fallback-delay", "", "delay before TLS races QUIC (default 200ms)")
 	check := fs.Bool("check", false, "connect and close without relaying data")
+	preconnect := fs.Bool("preconnect", true, "overlap proxy handshake with slow auto direct attempts")
 	debug := fs.Bool("debug", false, "log connection decisions to stderr")
 	showVersion := fs.Bool("version", false, "show version")
 	if err := fs.Parse(args); err != nil {
@@ -119,6 +120,9 @@ Connection options (put before HOST):`)
 		return err
 	}
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "preconnect" {
+			o.preconnect = preconnect
+		}
 		if f.Name == "debug" {
 			o.debug = debug
 		}

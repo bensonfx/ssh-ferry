@@ -63,40 +63,17 @@ func (t *transport) close() error {
 	return t.tls.NetConn().Close()
 }
 
-func (p endpoint) handshake(ctx context.Context, cfg *tls.Config, proto string) (*transport, error) {
+func handshake(ctx context.Context, cfg *tls.Config, proto string, addresses []string) (*transport, error) {
 	cfg = cfg.Clone()
 	if proto == "h3" {
 		cfg.NextProtos = []string{http3.NextProtoH3}
-		host, port, _ := net.SplitHostPort(p.addr)
-		// Resolve under our own deadline. quic.DialAddr's hostname lookup
-		// otherwise happens outside the caller's context.
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, errors.New("no proxy addresses")
-		}
-		var last error
-		for i, ip := range ips {
-			attempt := ctx
-			cancel := func() {}
-			if deadline, ok := ctx.Deadline(); ok {
-				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(ips)-i))
-			}
-			conn, err := quic.DialAddr(attempt, net.JoinHostPort(ip.String(), port), cfg, &quic.Config{
-				KeepAlivePeriod: 15 * time.Second, MaxIdleTimeout: 90 * time.Second,
-			})
-			cancel()
-			if err == nil {
-				return &transport{protocol: "h3", quic: conn}, nil
-			}
-			if certificateError(err) || ctx.Err() != nil {
+		return raceAddresses(ctx, addresses, func(ctx context.Context, addr string) (*transport, error) {
+			conn, err := quic.DialAddr(ctx, addr, cfg, &quic.Config{KeepAlivePeriod: 15 * time.Second, MaxIdleTimeout: 90 * time.Second})
+			if err != nil {
 				return nil, err
 			}
-			last = err
-		}
-		return nil, last
+			return &transport{protocol: "h3", quic: conn}, nil
+		}, func(t *transport) { t.close() })
 	}
 	switch proto {
 	case "h2":
@@ -106,24 +83,26 @@ func (p endpoint) handshake(ctx context.Context, cfg *tls.Config, proto string) 
 	case "ferry":
 		cfg.NextProtos = []string{"h2", "http/1.1"}
 	}
-	raw, err := tcp(ctx, p.addr)
-	if err != nil {
-		return nil, err
-	}
-	conn := tls.Client(raw, cfg)
-	if err := conn.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	negotiated := conn.ConnectionState().NegotiatedProtocol
-	if negotiated == "h2" {
-		return &transport{protocol: "h2", tls: conn}, nil
-	}
-	if proto == "h2" {
-		raw.Close()
-		return nil, errors.New("proxy did not negotiate h2")
-	}
-	return &transport{protocol: "https", tls: conn}, nil
+	return raceAddresses(ctx, addresses, func(ctx context.Context, addr string) (*transport, error) {
+		raw, err := tcp(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		conn := tls.Client(raw, cfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		negotiated := conn.ConnectionState().NegotiatedProtocol
+		if negotiated == "h2" {
+			return &transport{protocol: "h2", tls: conn}, nil
+		}
+		if proto == "h2" {
+			raw.Close()
+			return nil, errors.New("proxy did not negotiate h2")
+		}
+		return &transport{protocol: "https", tls: conn}, nil
+	}, func(t *transport) { t.close() })
 }
 
 func certificateError(err error) bool {
@@ -135,8 +114,14 @@ func certificateError(err error) bool {
 // sent until the winning transport is known. Never replay a CONNECT.
 func (c config) choose(ctx context.Context, cfg *tls.Config) (*transport, error) {
 	p := c.proxy
+	host, port, _ := net.SplitHostPort(p.addr)
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	addresses := interleave(ips, port)
 	if p.protocol != "ferry" {
-		return p.handshake(ctx, cfg, p.protocol)
+		return handshake(ctx, cfg, p.protocol, addresses)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -147,7 +132,7 @@ func (c config) choose(ctx context.Context, cfg *tls.Config) (*transport, error)
 	done := make(chan result)
 	start := func(protocol string) {
 		go func() {
-			t, err := p.handshake(ctx, cfg, protocol)
+			t, err := handshake(ctx, cfg, protocol, addresses)
 			select {
 			case done <- result{t, err}:
 			case <-ctx.Done():
@@ -185,21 +170,59 @@ func (c config) choose(ctx context.Context, cfg *tls.Config) (*transport, error)
 	}
 }
 
-func (c config) connectHTTP(ctx context.Context, target string, logger *log.Logger) (tunnel, string, error) {
+type handshakeResult struct {
+	t       *transport
+	err     error
+	elapsed time.Duration
+}
+
+func (c config) prepare(ctx context.Context) handshakeResult {
+	start := time.Now()
+	cfg, err := c.proxy.tlsConfig()
+	if err != nil {
+		return handshakeResult{err: err}
+	}
+	t, err := c.choose(ctx, cfg)
+	return handshakeResult{t, err, time.Since(start)}
+}
+
+// The unbuffered handoff keeps ownership here if direct wins. No target
+// name, CONNECT or proxy credential is needed to prepare the transport.
+func (c config) preconnectAfter(ctx context.Context, delay time.Duration) (*time.Timer, <-chan handshakeResult) {
+	ready := make(chan handshakeResult)
+	timer := time.AfterFunc(delay, func() {
+		r := c.prepare(ctx)
+		select {
+		case ready <- r:
+		case <-ctx.Done():
+			if r.t != nil {
+				r.t.close()
+			}
+		}
+	})
+	return timer, ready
+}
+
+func (c config) connectHTTP(ctx context.Context, target string, logger *log.Logger, warm <-chan handshakeResult) (tunnel, string, error) {
 	req, err := c.proxy.proxyRequest(target)
 	if err != nil {
 		return nil, "", err
 	}
-	cfg, err := c.proxy.tlsConfig()
-	if err != nil {
-		return nil, "", err
+	var r handshakeResult
+	if warm == nil {
+		r = c.prepare(ctx)
+	} else {
+		select {
+		case r = <-warm:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
 	}
-	start := time.Now()
-	t, err := c.choose(ctx, cfg)
-	if err != nil {
-		return nil, "", fmt.Errorf("proxy handshake: %w", err)
+	if r.err != nil {
+		return nil, "", fmt.Errorf("proxy handshake: %w", r.err)
 	}
-	logger.Printf("protocol=%s handshake=%s", t.protocol, time.Since(start).Round(time.Microsecond))
+	t := r.t
+	logger.Printf("protocol=%s handshake=%s preconnect=%t", t.protocol, r.elapsed.Round(time.Microsecond), warm != nil)
 	// Interrupt blocked writes and reads during setup, then detach the
 	// timeout so it can never terminate an established SSH session.
 	stop := context.AfterFunc(ctx, func() { t.close() })

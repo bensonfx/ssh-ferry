@@ -284,3 +284,77 @@ func TestFerryHTTP1Only(t *testing.T) {
 		t.Fatal(log.String())
 	}
 }
+
+func TestPreconnect(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "test.invalid:22", true, 200)
+	for _, proto := range []string{"https", "h2", "h3"} {
+		c, err := loadConfig(options{}, proto+"://"+p.addr)
+		if err != nil || !c.preconnect {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		before := p.requests.Load()
+		_, warm := c.preconnectAfter(ctx, 0)
+		ready := make(chan handshakeResult, 1)
+		select {
+		case r := <-warm:
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			ready <- r
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if p.requests.Load() != before {
+			t.Fatal("speculative CONNECT")
+		}
+		conn, via, err := c.connectHTTP(ctx, "test.invalid:22", log.New(io.Discard, "", 0), ready)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+		if via != proto || p.requests.Load() != before+1 {
+			t.Fatal(via, p.requests.Load())
+		}
+	}
+}
+
+// The first endpoint accepts TCP but never speaks TLS, and drops QUIC.
+// Both transports must advance without waiting for half the setup budget.
+func TestStalledProxyHandshake(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "test.invalid:22", true, 200)
+	stalled := startProxy(t, "test.invalid:22", false, 200)
+	for _, proto := range []string{"https", "h3"} {
+		t.Run(proto, func(t *testing.T) {
+			first := stalled.addr
+			if proto == "https" {
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer l.Close()
+				first = l.Addr().String()
+			}
+			cfg, err := (endpoint{addr: p.addr}).tlsConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			start := time.Now()
+			tr, err := handshake(ctx, cfg, proto, []string{first, p.addr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.close()
+			elapsed := time.Since(start)
+			t.Logf("second address handshake in %s", elapsed)
+			if elapsed >= 2*time.Second || tr.protocol != proto || p.requests.Load() != 0 {
+				t.Fatal(elapsed, tr.protocol)
+			}
+		})
+	}
+}

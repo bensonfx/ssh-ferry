@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -107,11 +109,12 @@ func TestMultipleCandidates(t *testing.T) {
 
 func BenchmarkDirectSetup(b *testing.B) {
 	addr, _ := localEcho(b, "127.0.0.1")
-	c := config{}
+	c := config{mode: "auto", directTimeout: defaultDirectTimeout, preconnect: true}
+	logger := log.New(io.Discard, "", 0)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		conn, _, err := c.tryLocal(b.Context(), addr)
+		conn, _, err := c.connect(b.Context(), addr, logger)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -134,5 +137,50 @@ func TestCandidateDelay(t *testing.T) {
 		if got := candidateDelay(tc.budget, tc.count); got != tc.want {
 			t.Errorf("candidateDelay(%s, %d) = %s, want %s", tc.budget, tc.count, got, tc.want)
 		}
+	}
+}
+
+func TestFamilyOrder(t *testing.T) {
+	var ips []netip.Addr
+	for _, s := range []string{"fd00::1", "fd00::2", "fd00::3", "10.0.0.1", "::ffff:10.0.0.1", "10.0.0.2"} {
+		ips = append(ips, netip.MustParseAddr(s))
+	}
+	got, _ := (config{}).candidates(ips, "22", false)
+	if !slices.Equal(got, []string{"[fd00::1]:22", "10.0.0.1:22", "[fd00::2]:22", "10.0.0.2:22", "[fd00::3]:22"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestStalledCandidates(t *testing.T) {
+	for _, n := range []int{2, 5, 9} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+			defer cancel()
+			addresses := make([]string, n)
+			addresses[n-1] = "reachable"
+			var active atomic.Int32
+			got, err := raceAddresses(ctx, addresses, func(ctx context.Context, addr string) (string, error) {
+				if active.Add(1) > 4 {
+					t.Error("too many attempts")
+				}
+				defer active.Add(-1)
+				if addr == "reachable" {
+					return addr, nil
+				}
+				<-ctx.Done()
+				return "", ctx.Err()
+			}, func(string) {})
+			if err != nil || got != "reachable" {
+				t.Fatal(n, got, err)
+			}
+			if n == 2 && time.Since(start) != 50*time.Millisecond {
+				t.Fatal(time.Since(start))
+			}
+			synctest.Wait()
+			if active.Load() != 0 {
+				t.Fatal("pending dials")
+			}
+		})
 	}
 }
