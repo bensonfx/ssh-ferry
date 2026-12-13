@@ -101,7 +101,11 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 		}
 	}
 	if c.mode != "direct" && c.proxyName == "" {
-		fmt.Fprintln(out, "尚未选择代理。运行 ssh-ferry setup NAME URL。")
+		if len(f.Proxies) > 0 {
+			fmt.Fprintln(out, "尚未选择代理。运行 ssh-ferry list 查看节点，再用 ssh-ferry NAME 选择默认节点。")
+		} else {
+			fmt.Fprintln(out, "尚未选择代理。运行 ssh-ferry setup NAME URL。")
+		}
 	}
 	fmt.Fprintf(out, "Cache    %s\nConfig   %s\n", c.cache.mode, path)
 	return nil

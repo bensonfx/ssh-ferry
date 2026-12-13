@@ -23,7 +23,8 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   ProxyCommand ssh-ferry %h %p work               默认优先直连，需要中转时用 work
   ProxyCommand ssh-ferry --mode proxy %h %p work  始终通过 work
   ProxyCommand ssh-ferry --mode direct %h %p      只直连
-省略第三个参数时使用当前默认节点。第三个参数也可以是 HOST:PORT 或代理 URL。
+第三个参数也可以是 HOST:PORT 或代理 URL。省略时先看 SSH_PROXY_SERVER，再看保存的默认节点。
+未选择代理时，自动模式仍可直连允许的内网目标。add 只保存节点，运行 ssh-ferry work 选为默认。
 
 常用命令
   ssh-ferry list                    列出节点和编号，不带参数也可查看

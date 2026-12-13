@@ -175,6 +175,45 @@ func TestNoBundledProxies(t *testing.T) {
 	}
 }
 
+func TestSavedNodesRequireExplicitSelection(t *testing.T) {
+	isolated(t)
+	for _, name := range []string{"beta", "alpha"} {
+		if err := run([]string{"add", name, "https://" + name + ".example.com"}, nil, io.Discard, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		c, err := loadConfig(options{}, "")
+		if err != nil || c.proxyName != "" || c.proxy.addr != "" || c.preconnect || c.cache.mode != "off" {
+			t.Fatal("add implicitly activated a proxy", err)
+		}
+	}
+	if _, err := loadConfig(options{mode: "proxy"}, ""); !errors.Is(err, errNoProxy) {
+		t.Fatal("proxy mode must require a selection", err)
+	}
+	var out bytes.Buffer
+	if err := run([]string{"status"}, nil, &out, io.Discard); err != nil || !strings.Contains(out.String(), "ssh-ferry list") {
+		t.Fatal("status should explain how to select an existing node", err)
+	}
+	path, err := configPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSH_PROXY_SERVER", "beta")
+	for explicit, want := range map[string]string{"": "beta", "alpha": "alpha"} {
+		c, err := loadConfig(options{}, explicit)
+		if err != nil || c.proxyName != want {
+			t.Fatal("unexpected temporary selection", err)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("temporary selection modified saved configuration", err)
+	}
+}
+
 func TestPublishedExamples(t *testing.T) {
 	var f fileConfig
 	if err := readConfig("config.example.json", &f); err != nil {
@@ -199,7 +238,7 @@ func TestPublishedExamples(t *testing.T) {
 // independent of the operator's own network, even in the test fixtures.
 func TestPublicGuideEndpoints(t *testing.T) {
 	pattern := regexp.MustCompile(`(?:https|h2|h3|ferry|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
-	for _, file := range []string{"README.md", "help.go", ".github/workflows/ci.yml"} {
+	for _, file := range []string{"README.md", "AGENTS.md", "help.go", ".github/workflows/ci.yml"} {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
