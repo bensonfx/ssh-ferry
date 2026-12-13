@@ -224,3 +224,19 @@ func TestConfigOnlyToken(t *testing.T) {
 		t.Fatal("builtin override failed")
 	}
 }
+
+func TestLegacyBase64LineEnding(t *testing.T) {
+	const value = "user:  one:two  "
+	for _, ending := range []string{"", "\n", "\r\n"} {
+		raw := base64.StdEncoding.EncodeToString([]byte(value + ending))
+		plain, err := decodeCredential("proxy.example:443", raw)
+		if err != nil || string(plain) != value {
+			t.Errorf("legacy suffix %q was not handled correctly", ending)
+		}
+	}
+	for _, bad := range []string{"user:pw\r", "user:pw\n\n", "user:pw\r\nextra\n", "user:\npw", "user\r:pw", "missing-colon\n"} {
+		if _, err := decodeCredential("proxy.example:443", base64.StdEncoding.EncodeToString([]byte(bad))); err == nil {
+			t.Error("accepted a malformed legacy credential")
+		}
+	}
+}

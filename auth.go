@@ -153,6 +153,11 @@ func decodeCredential(scope, raw string) ([]byte, error) {
 		}
 	} else {
 		plain, err = base64.StdEncoding.DecodeString(raw)
+		// Legacy credentials were often created with echo | base64.
+		// Remove one line ending, never spaces or embedded line breaks.
+		if bytes.HasSuffix(plain, []byte("\n")) {
+			plain = bytes.TrimSuffix(plain[:len(plain)-1], []byte("\r"))
+		}
 	}
 	if err != nil || !bytes.Contains(plain, []byte(":")) || bytes.ContainsAny(plain, "\r\n") {
 		clear(plain)
