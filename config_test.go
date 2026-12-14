@@ -53,7 +53,7 @@ func TestConfig(t *testing.T) {
 	isolated(t)
 	path := writeFile(t, "config.json", []byte(`{
 		"mode":"proxy","default_proxy":"example","direct_timeout":"1s",
-		"proxies":{"example":{"url":"h3://[::1]","server_name":"proxy.test"}}
+		"proxies":{"example":{"url":"http3://[::1]","server_name":"proxy.test"}}
 	}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	t.Setenv("SSH_PROXY_TIMEOUT", "0.25")
@@ -78,7 +78,14 @@ func TestConfig(t *testing.T) {
 
 func TestValidation(t *testing.T) {
 	isolated(t)
-	for _, bad := range []string{"ftp://example.org", "host", "host:0", "host:65536", "ssh://example.org", "https://u:secret@host", "http://h", "h2://h/path", "h3://host:", "ssh://u:pwd@host", "http://bad\nrequest", "https://host?attr=a"} {
+	p, err := parseEndpoint(proxySpec{URL: "http3://proxy.example.com"}, "")
+	if err != nil || p.protocol != "h3" || p.addr != "proxy.example.com:443" {
+		t.Fatalf("http3 URL was not normalized: %+v %v", p, err)
+	}
+	if _, err := parseEndpoint(proxySpec{URL: "h3://proxy.example.com"}, ""); err == nil {
+		t.Fatal("legacy h3 URL scheme must be rejected")
+	}
+	for _, bad := range []string{"ftp://example.org", "host", "host:0", "host:65536", "ssh://example.org", "https://u:secret@host", "http://h", "h2://h/path", "http3://host:", "ssh://u:pwd@host", "http://bad\nrequest", "https://host?attr=a"} {
 		_, err := parseEndpoint(proxySpec{URL: bad}, "")
 		if err == nil || strings.Contains(err.Error(), "secret") {
 			t.Errorf("unsafe proxy %q: %v", bad, err)

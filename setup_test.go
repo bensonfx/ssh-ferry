@@ -23,7 +23,7 @@ func TestSetup(t *testing.T) {
 	t.Setenv("PROXY_AUTH", "")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	args := []string{"setup", "--name", "office", "--token-stdin", "--code-file", code, "h3://" + p.addr}
+	args := []string{"setup", "--name", "office", "--token-stdin", "--code-file", code, "http3://" + p.addr}
 	if err := run(args, strings.NewReader(token), &out, &log); err != nil {
 		t.Fatal(err)
 	}

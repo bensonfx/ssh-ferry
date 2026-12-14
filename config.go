@@ -251,16 +251,26 @@ func parseEndpoint(s proxySpec, override string) (endpoint, error) {
 	if err != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return endpoint{}, errors.New("invalid proxy URL")
 	}
+	if u.Scheme == "h3" {
+		return endpoint{}, errors.New("replace h3:// with http3:// in the proxy URL")
+	}
+	// Preserve the existing --protocol h3 and SSH_PROXY_PROTOCOL=h3 overrides.
+	if override == "h3" {
+		override = "http3"
+	}
 	proto := cmp.Or(override, u.Scheme)
 	if (proto == "ssh") != (u.Scheme == "ssh") {
 		return endpoint{}, errors.New("SSH requires an ssh://user@host endpoint")
 	}
 	for _, name := range []string{u.Scheme, proto} {
 		switch name {
-		case "https", "ferry", "h2", "h3", "ssh":
+		case "https", "ferry", "h2", "http3", "ssh":
 		default:
 			return endpoint{}, errors.New("unsupported proxy protocol")
 		}
+	}
+	if proto == "http3" {
+		proto = "h3"
 	}
 	port := u.Port()
 	if bare && port == "" {

@@ -41,7 +41,7 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
 
 连接选项放在 HOST 前，如 ProxyCommand ssh-ferry --mode proxy %h %p
   --mode auto|direct|proxy          自动选路（默认）、仅直连、仅中转
-  --protocol ferry|https|h2|h3|ssh  ferry 竞速 QUIC 和 TCP/TLS 握手
+  --protocol ferry|https|h2|http3|ssh  ferry 竞速 QUIC 和 TCP/TLS 握手
   --user-agent VALUE               仅本次 HTTP CONNECT 覆盖 User-Agent
   --cache safe|adaptive|off         默认 safe，可用 --no-cache 临时绕过
   --debug                           在 stderr 显示路径和耗时，不影响 SSH 数据
@@ -82,7 +82,7 @@ HTTP CONNECT 的 User-Agent 默认包含程序版本和平台，所有 HTTP 代�
   ssh-ferry proxy user-agent --reset           删除覆盖，恢复动态默认值
   ssh-ferry check --user-agent "Example/2.0" host.example.com 22  仅本次覆盖
 
-支持 https://、h2://、h3://、ferry:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
+支持 https://、h2://、http3://、ferry:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
 ferry:// 在 HTTP/3 与 TLS（HTTP/2 或 HTTP/1.1）之间协商，只发送一次 CONNECT。
 用 --server-name 指定 TLS 验证名。SSH 跳板可用 Agent 和 --known-hosts。
 需要同时保存凭据并切换时请用 ssh-ferry setup NAME URL。`

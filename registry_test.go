@@ -109,7 +109,7 @@ func TestEndpointIdentityChanges(t *testing.T) {
 		url, server string
 		keep        bool
 	}{
-		{"h3://proxy.example", "", true},
+		{"http3://proxy.example", "", true},
 		{"ferry://proxy.example", "other.example", false},
 		{"https://proxy.example:8443", "", false},
 		{"https://elsewhere.example", "", false},
@@ -237,7 +237,7 @@ func TestPublishedExamples(t *testing.T) {
 // Public examples must use reserved documentation hosts. Keep the policy
 // independent of the operator's own network, even in the test fixtures.
 func TestPublicGuideEndpoints(t *testing.T) {
-	pattern := regexp.MustCompile(`(?:https|h2|h3|ferry|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
+	pattern := regexp.MustCompile(`(?:https|h2|h3|http3|ferry|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
 	for _, file := range []string{"README.md", "AGENTS.md", "help.go", ".github/workflows/ci.yml"} {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -249,6 +249,26 @@ func TestPublicGuideEndpoints(t *testing.T) {
 				continue
 			}
 			t.Errorf("%s contains an unexpected endpoint, use a documentation domain", file)
+		}
+	}
+}
+
+func TestHTTP3PublicURL(t *testing.T) {
+	isolated(t)
+	const url = "http3://proxy.example.com:443"
+	for _, args := range [][]string{{"add", "edge", url}, {"edge"}, {"list", "--json"}, {"status", "--json"}} {
+		var out bytes.Buffer
+		if err := run(args, nil, &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if args[len(args)-1] == "--json" && !strings.Contains(out.String(), `"url":"`+url+`"`) {
+			t.Fatal("non-reusable URL", out.String())
+		}
+	}
+	for _, override := range []string{"http3", "h3"} {
+		p, err := parseEndpoint(proxySpec{URL: "https://proxy.example.com"}, override)
+		if err != nil || p.protocol != "h3" || p.displayURL() != url {
+			t.Fatal("HTTP/3 override", err)
 		}
 	}
 }

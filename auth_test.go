@@ -91,7 +91,7 @@ func TestImportAndConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PROXY_AUTH", "")
-	for _, proto := range []string{"https", "h2", "h3"} {
+	for _, proto := range []string{"https", "h2", "http3"} {
 		var log bytes.Buffer
 		if err := run([]string{"--mode", "proxy", "--check", "--debug", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, &log); err != nil {
 			t.Fatal(err)
@@ -203,7 +203,7 @@ func TestConfigOnlyToken(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeConfig(fmt.Sprintf(`{"default_proxy":"local","proxies":{"local":{"url":"h3://%s","proxy_auth":%q}}}`, p.addr, token))
+	writeConfig(fmt.Sprintf(`{"default_proxy":"local","proxies":{"local":{"url":"http3://%s","proxy_auth":%q}}}`, p.addr, token))
 	if err := run([]string{"auth", "unlock", "--code-file", code}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}

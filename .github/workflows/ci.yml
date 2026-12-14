@@ -96,6 +96,8 @@ jobs:
           cat > "$RUNNER_TEMP/guide.md" <<'EOF'
           ## 快速开始
 
+          从 v0.3.0 升级请把代理 URL 的 `h3://` 改成 `http3://`。可用 `ssh-ferry proxy user-agent` 查看 HTTP CONNECT 的 User-Agent。
+
           请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
 
           - macOS 选 darwin，Apple Silicon 选 arm64，Intel 选 amd64。

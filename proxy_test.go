@@ -99,7 +99,7 @@ func TestCONNECT(t *testing.T) {
 	for _, test := range []struct {
 		protocol string
 		major    int32
-	}{{"https", 1}, {"h2", 2}, {"h3", 3}, {"ferry", 3}} {
+	}{{"https", 1}, {"h2", 2}, {"http3", 3}, {"ferry", 3}} {
 		t.Run(test.protocol, func(t *testing.T) {
 			var out, stderr bytes.Buffer
 			body := bytes.Repeat([]byte{1, 0, 3, 128, 9, 255}, 256<<10)
@@ -169,7 +169,7 @@ func TestDirectBudget(t *testing.T) {
 func TestStatusAndAuth(t *testing.T) {
 	isolated(t)
 	p := startProxy(t, "remote.test:22", true, 407)
-	for _, proto := range []string{"https", "h2", "h3", "ferry"} {
+	for _, proto := range []string{"https", "h2", "http3", "ferry"} {
 		n := p.requests.Load()
 		err := run([]string{"--mode", "proxy", "--check", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "sensitive") || p.requests.Load() != n+1 {
@@ -185,7 +185,7 @@ func TestStatusAndAuth(t *testing.T) {
 func TestCertificateRejection(t *testing.T) {
 	isolated(t)
 	p := startProxy(t, "private.invalid:22", true, 200)
-	for _, proto := range []string{"https", "h2", "h3", "ferry"} {
+	for _, proto := range []string{"https", "h2", "http3", "ferry"} {
 		c, err := loadConfig(options{mode: "proxy", delay: "1s"}, proto+"://"+p.addr)
 		if err != nil {
 			t.Fatal(err)
@@ -201,7 +201,7 @@ func TestCertificateRejection(t *testing.T) {
 func TestConnectTimeout(t *testing.T) {
 	isolated(t)
 	p := startProxy(t, "remote.test:22", true, 0)
-	for _, proto := range []string{"https", "h2", "h3"} {
+	for _, proto := range []string{"https", "h2", "http3"} {
 		start := time.Now()
 		c, err := loadConfig(options{mode: "proxy", connectTimeout: "150ms"}, proto+"://"+p.addr)
 		if err != nil {
@@ -218,7 +218,7 @@ func BenchmarkCONNECT(b *testing.B) {
 	isolated(b)
 	p := startProxy(b, "private.invalid:22", true, 200)
 	logger := log.New(io.Discard, "", 0)
-	for _, proto := range []string{"https", "h2", "h3"} {
+	for _, proto := range []string{"https", "h2", "http3"} {
 		b.Run(proto, func(b *testing.B) {
 			c, err := loadConfig(options{mode: "proxy"}, proto+"://"+p.addr)
 			if err != nil {
@@ -288,7 +288,7 @@ func TestFerryHTTP1Only(t *testing.T) {
 func TestPreconnect(t *testing.T) {
 	isolated(t)
 	p := startProxy(t, "test.invalid:22", true, 200)
-	for _, proto := range []string{"https", "h2", "h3"} {
+	for _, proto := range []string{"https", "h2", "http3"} {
 		c, err := loadConfig(options{}, proto+"://"+p.addr)
 		if err != nil || !c.preconnect {
 			t.Fatal(err)
@@ -315,7 +315,7 @@ func TestPreconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 		conn.Close()
-		if via != proto || p.requests.Load() != before+1 {
+		if via != c.proxy.protocol || p.requests.Load() != before+1 {
 			t.Fatal(via, p.requests.Load())
 		}
 	}

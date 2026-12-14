@@ -140,15 +140,17 @@ TCP 成功只能说明端口可达。不同网络可能复用相同的内网地�
 | 省略或本地别名 | 省略时读取环境变量或已选节点。别名须先在本机设置。 |
 | `proxy.example.com:443` 或 `https://proxy.example.com` | TLS 上的 HTTP/1.1 CONNECT |
 | `h2://proxy.example.com` | 要求 ALPN 协商 HTTP/2 |
-| `h3://proxy.example.com` | QUIC 上的 HTTP/3 CONNECT，要求中转支持 UDP 和 CONNECT |
+| `http3://proxy.example.com` | QUIC 上的 HTTP/3 CONNECT，要求中转支持 UDP 和 CONNECT |
 | `ferry://proxy.example.com` | 先尝试 QUIC 握手，200 ms 后加入 TCP/TLS 竞速。TLS 可协商 h2 或 HTTP/1.1。 |
 | `ssh://user@jump.example.com:22` | SSH 跳板的 `direct-tcpip` 通道 |
+
+从 v0.3.0 升级时，请将配置文件、环境变量和 SSH 命令中的旧 URL 前缀 `h3://` 改为 `http3://`。相同代理地址和身份可沿用原凭据。`--protocol http3` 和 `SSH_PROXY_PROTOCOL=http3` 也支持原有短名 `h3`，诊断仍显示 `via=h3`。
 
 `--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址。
 
 ```sh
 ssh-ferry --check --debug 10.20.0.8 22 work
-ssh-ferry --check --mode proxy --protocol h3 10.20.0.8 22 work
+ssh-ferry --check --mode proxy --protocol http3 10.20.0.8 22 work
 ssh-ferry --check --mode direct 10.20.0.8 22
 ```
 
@@ -175,7 +177,7 @@ ssh-ferry check 10.20.0.8
 ssh-ferry check --debug 10.20.0.8 2222 office
 ```
 
-`check` 总是经过代理，默认目标端口为 22。显示 `tunnel ready` 说明已为该目标成功建立隧道。`via=h3`、`via=h2`、`via=https` 分别表示本次使用了 HTTP/3、HTTP/2、TLS 上的 HTTP/1.1。这个结果只说明本次成功的路径。要验证某一种传输可单独运行 `ssh-ferry check --protocol h3 10.20.0.8 22 office`。指定 `--protocol ferry` 也能临时让已有 HTTPS 节点自动协商。
+`check` 总是经过代理，默认目标端口为 22。显示 `tunnel ready` 说明已为该目标成功建立隧道。`via=h3`、`via=h2`、`via=https` 分别表示本次使用了 HTTP/3、HTTP/2、TLS 上的 HTTP/1.1。这个结果只说明本次成功的路径。要验证某一种传输可单独运行 `ssh-ferry check --protocol http3 10.20.0.8 22 office`。指定 `--protocol ferry` 也能临时让已有 HTTPS 节点自动协商。
 
 HTTP 握手成功后，中转还需允许 CONNECT、通过代理认证并能访问目标。若已协商 h3 但代理返回 405，程序会指出 h3 上的 CONNECT 被拒绝。此时可单独检查 `--protocol https`。407 表示需要核对代理认证，502 通常表示代理无法连接目标。代理端记录日志时请隐藏 `Proxy-Authorization`，其中的 Basic 认证值可还原出密码。
 

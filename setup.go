@@ -21,6 +21,14 @@ type proxyRow struct {
 	Active   bool   `json:"active"`
 }
 
+func (p endpoint) displayURL() string {
+	scheme := p.protocol
+	if scheme == "h3" {
+		scheme = "http3"
+	}
+	return scheme + "://" + p.addr
+}
+
 // Only expose public endpoint data. Credential fields never enter the
 // text or JSON representation.
 func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
@@ -41,7 +49,7 @@ func (f fileConfig) listProxies(out io.Writer, asJSON bool) error {
 		if name == current {
 			p = effective
 		}
-		rows = append(rows, proxyRow{Number: i + 1, Name: name, URL: p.protocol + "://" + p.addr, Default: name == f.DefaultProxy, Previous: name == f.PreviousProxy, Active: name == current})
+		rows = append(rows, proxyRow{Number: i + 1, Name: name, URL: p.displayURL(), Default: name == f.DefaultProxy, Previous: name == f.PreviousProxy, Active: name == current})
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(rows)
@@ -80,7 +88,7 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	status := map[string]string{"mode": c.mode, "config": path, "default": f.DefaultProxy, "previous": f.PreviousProxy, "default_source": f.defaultSource(), "cache": c.cache.mode}
 	if c.mode != "direct" && c.proxyName != "" {
 		status["effective"], status["proxy"], status["source"] = c.proxyName, c.proxyName, c.proxySource
-		status["url"] = c.proxy.protocol + "://" + c.proxy.addr
+		status["url"] = c.proxy.displayURL()
 		status["credential"], status["credential_source"] = c.proxy.credentialStatus()
 		if status["credential"] == "legacy" {
 			status["upgrade"] = status["credential_source"]
