@@ -15,18 +15,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const defaultDirectTimeout = 150 * time.Millisecond
 
 type options struct {
 	cache                                string
-	config, mode, protocol               string
+	config, mode, protocol, userAgent    string
 	directTimeout, connectTimeout, delay string
 	debug, preconnect                    *bool
 }
 
 type fileConfig struct {
+	UserAgent      string               `json:"user_agent,omitempty"`
 	Cache          cacheConfig          `json:"cache,omitzero"`
 	ProxyAuth      string               `json:"proxy_auth,omitempty"`
 	Mode           string               `json:"mode,omitempty"`
@@ -52,8 +56,8 @@ type proxySpec struct {
 
 type endpoint struct {
 	proxySpec
-	protocol, addr, user string
-	globalAuth           bool
+	protocol, addr, user, userAgent string
+	globalAuth                      bool
 }
 
 type config struct {
@@ -131,6 +135,13 @@ func duration(s string, allowZero bool) (time.Duration, error) {
 	return v, nil
 }
 
+func validateUserAgent(s string) error {
+	if !utf8.ValidString(s) || !httpguts.ValidHeaderFieldValue(s) || strings.TrimSpace(s) != s {
+		return errors.New("invalid User-Agent header value")
+	}
+	return nil
+}
+
 func loadConfig(o options, proxy string) (c config, err error) {
 	var f fileConfig
 	if err = readConfig(cmp.Or(o.config, os.Getenv("SSH_PROXY_CONFIG")), &f); err != nil {
@@ -189,6 +200,12 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 		return
 	}
 	c.proxyName, c.proxySource, c.proxy, err = f.resolveProxy(proxy, o.protocol)
+	if err == nil && c.proxy.protocol != "ssh" {
+		c.proxy.userAgent = cmp.Or(o.userAgent, f.UserAgent)
+		if err = validateUserAgent(c.proxy.userAgent); err != nil {
+			return c, err
+		}
+	}
 	if c.mode == "auto" && errors.Is(err, errNoProxy) {
 		// A fresh install may still reach eligible LAN targets without a proxy.
 		c.preconnect = false

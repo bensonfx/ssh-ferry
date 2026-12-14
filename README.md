@@ -152,6 +152,19 @@ ssh-ferry --check --mode proxy --protocol h3 10.20.0.8 22 work
 ssh-ferry --check --mode direct 10.20.0.8 22
 ```
 
+### 设置 HTTP CONNECT 的 User-Agent
+
+HTTP/1.1、HTTP/2 和 HTTP/3 默认发送 `ssh-ferry/<版本> (<系统>; <架构>)`。版本和平台取自当前二进制。直连和 SSH 跳板不发送这个请求头。
+
+```sh
+ssh-ferry proxy user-agent                         # 查看当前值
+ssh-ferry proxy user-agent 'Example/1.0 (Desktop)' # 保存到 config.json
+ssh-ferry check --user-agent 'Example/2.0' host.example.com 22  # 仅本次覆盖
+ssh-ferry proxy user-agent --reset                 # 删除 user_agent，恢复动态默认值
+```
+
+`--user-agent` 放在目标地址前，优先于配置文件顶层的 `user_agent`。填写完整的请求头值，不含 `User-Agent:` 前缀。配置项为空或缺省时使用动态默认值。管理命令支持 `--config PATH` 指定配置文件。
+
 ### 如何确认代理支持哪种协议
 
 `ferry://` 适用于提供 HTTP CONNECT 的 TLS 代理。客户端先尝试 QUIC 和 HTTP/3，必要时通过 TCP 上的 TLS 和 ALPN 协商 HTTP/2 或 HTTP/1.1。协议取决于服务端监听、网络可达性和握手协商。请求头无法开启服务端没有提供的协议。SSH 跳板要明确写成 `ssh://`，不会自动试探 SSH 或 SOCKS。

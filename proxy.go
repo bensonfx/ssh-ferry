@@ -12,18 +12,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
+var defaultUserAgent = "ssh-ferry/" + version + " (" + runtime.GOOS + "; " + runtime.GOARCH + ")"
+
 func (p endpoint) proxyRequest(target string) (*http.Request, error) {
 	req := &http.Request{
 		Method: http.MethodConnect, URL: &url.URL{Host: target, Scheme: "https"}, Host: target,
 		Header: make(http.Header),
 	}
-	req.Header.Set("User-Agent", "ssh-ferry")
+	req.Header.Set("User-Agent", cmp.Or(p.userAgent, defaultUserAgent))
 	auth, err := p.authorization()
 	if err != nil {
 		return nil, err

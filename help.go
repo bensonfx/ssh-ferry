@@ -36,11 +36,13 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   ssh-ferry token --proxy work      隐藏输入账号密码，仅生成可分发密文
   ssh-ferry check 10.20.0.8         强制测试代理隧道，默认端口 22
   ssh-ferry cache                   查看加密选路缓存统计
+  ssh-ferry proxy user-agent [VALUE | --reset]  查看、保存或恢复默认 User-Agent
   ssh-ferry version                 显示版本和平台
 
 连接选项放在 HOST 前，如 ProxyCommand ssh-ferry --mode proxy %h %p
   --mode auto|direct|proxy          自动选路（默认）、仅直连、仅中转
   --protocol ferry|https|h2|h3|ssh  ferry 竞速 QUIC 和 TCP/TLS 握手
+  --user-agent VALUE               仅本次 HTTP CONNECT 覆盖 User-Agent
   --cache safe|adaptive|off         默认 safe，可用 --no-cache 临时绕过
   --debug                           在 stderr 显示路径和耗时，不影响 SSH 数据
 
@@ -73,6 +75,12 @@ ssh-ferry status 显示当前代理和选择来源。
   ssh-ferry work
   ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
   ssh-ferry proxy use jump
+
+HTTP CONNECT 的 User-Agent 默认包含程序版本和平台，所有 HTTP 代理共用。
+  ssh-ferry proxy user-agent                   查看当前值
+  ssh-ferry proxy user-agent "Example/1.0"     保存到 config.json 的 user_agent
+  ssh-ferry proxy user-agent --reset           删除覆盖，恢复动态默认值
+  ssh-ferry check --user-agent "Example/2.0" host.example.com 22  仅本次覆盖
 
 支持 https://、h2://、h3://、ferry:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
 ferry:// 在 HTTP/3 与 TLS（HTTP/2 或 HTTP/1.1）之间协商，只发送一次 CONNECT。

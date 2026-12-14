@@ -111,10 +111,47 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	return nil
 }
 
+func configureUserAgent(args []string, out, stderr io.Writer) error {
+	fs := flag.NewFlagSet("proxy user-agent", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfg := fs.String("config", "", "config.json path")
+	reset := fs.Bool("reset", false, "删除已保存的 User-Agent，恢复版本和平台默认值")
+	const usage = "usage: ssh-ferry proxy user-agent [--config PATH] [VALUE | --reset]"
+	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 1 || fs.NArg() == 1 && (*reset || fs.Arg(0) == "") {
+		return errors.New(usage)
+	}
+	path, f, err := managementConfig(*cfg)
+	if err != nil {
+		return err
+	}
+	ua := f.UserAgent
+	if *reset || fs.NArg() == 1 {
+		ua = fs.Arg(0)
+	}
+	if err := validateUserAgent(ua); err != nil {
+		return err
+	}
+	if ua != f.UserAgent {
+		f.UserAgent = ua
+		if err := saveConfig(path, f); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintln(out, cmp.Or(ua, defaultUserAgent))
+	return err
+}
+
 // Keep interactive setup separate from ProxyCommand. A connection must
 // never consume bytes from OpenSSH as answers to a prompt.
 func configure(args []string, in io.Reader, out, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry setup [options] [NAME] [PROXY]\n       ssh-ferry proxy list [--json] | set [options] NAME URL | use NAME"
+	const usage = "Usage: ssh-ferry setup [options] [NAME] [PROXY]\n       ssh-ferry proxy list [--json] | set [options] NAME URL | use NAME\n       ssh-ferry proxy user-agent [--config PATH] [VALUE | --reset]"
 	action := args[0]
 	args = args[1:]
 	if action == "proxy" {
@@ -123,6 +160,9 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 			return nil
 		}
 		action, args = args[0], args[1:]
+		if action == "user-agent" {
+			return configureUserAgent(args, out, stderr)
+		}
 		if action == "add" {
 			action = "set"
 		}

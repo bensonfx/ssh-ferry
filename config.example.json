@@ -1,4 +1,5 @@
 {
+  "user_agent": "",
   "mode": "auto",
   "default_proxy": "work",
   "direct_timeout": "150ms",

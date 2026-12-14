@@ -90,6 +90,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	}
 	fs.StringVar(&o.config, "config", "", "指定 config.json 的路径")
 	fs.StringVar(&o.mode, "mode", "", "auto（默认）、direct 或 proxy")
+	fs.StringVar(&o.userAgent, "user-agent", "", "仅本次 HTTP CONNECT 使用的 User-Agent")
 	fs.StringVar(&o.protocol, "protocol", "", "ferry、https、h2、h3 或 ssh")
 	fs.StringVar(&o.directTimeout, "direct-timeout", "", "自动直连预算（默认 "+defaultDirectTimeout.String()+"）")
 	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "强制直连或代理建连超时（默认 10s）")
