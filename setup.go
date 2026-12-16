@@ -22,11 +22,7 @@ type proxyRow struct {
 }
 
 func (p endpoint) displayURL() string {
-	scheme := p.protocol
-	if scheme == "h3" {
-		scheme = "http3"
-	}
-	return scheme + "://" + p.addr
+	return canonicalProxyScheme(p.protocol) + "://" + p.addr
 }
 
 // Only expose public endpoint data. Credential fields never enter the
@@ -159,7 +155,7 @@ func configureUserAgent(args []string, out, stderr io.Writer) error {
 // Keep interactive setup separate from ProxyCommand. A connection must
 // never consume bytes from OpenSSH as answers to a prompt.
 func configure(args []string, in io.Reader, out, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry setup [options] [NAME] [PROXY]\n       ssh-ferry proxy list [--json] | set [options] NAME URL | use NAME\n       ssh-ferry proxy user-agent [--config PATH] [VALUE | --reset]"
+	const usage = "Usage: ssh-ferry setup [options] [NAME] [PROXY]\n       ssh-ferry proxy list [--json] | status [--json] | set [options] NAME URL | use NAME\n       ssh-ferry proxy rm NAME | rename OLD NEW\n       ssh-ferry proxy export [options] FILE | import [options] FILE\n       ssh-ferry proxy user-agent [--config PATH] [VALUE | --reset]"
 	action := args[0]
 	args = args[1:]
 	if action == "proxy" {
@@ -173,6 +169,16 @@ func configure(args []string, in io.Reader, out, stderr io.Writer) error {
 		}
 		if action == "add" {
 			action = "set"
+		}
+		switch action {
+		case "rm":
+			return removeProxy(args, stderr)
+		case "rename":
+			return renameProxy(args, stderr)
+		case "export":
+			return exportProxies(args, in, stderr)
+		case "import":
+			return importProxies(args, in, stderr)
 		}
 		if action != "list" && action != "status" && action != "switch" && action != "set" && action != "use" {
 			return errors.New(usage)

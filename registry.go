@@ -18,9 +18,13 @@ var errNoProxy = errors.New("no proxy selected, run ssh-ferry setup NAME URL or 
 // keys remain readable, including raw endpoints saved by previous versions.
 func validateAlias(name string) error {
 	switch name {
-	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "setup", "add", "cache":
+	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "setup", "add", "rm", "rename", "export", "import", "cache":
 		return fmt.Errorf("%q is a command, choose another proxy name", name)
 	}
+	return validateAliasSyntax(name)
+}
+
+func validateAliasSyntax(name string) error {
 	if name == "" || strings.HasPrefix(name, "-") || strings.Trim(name, "0123456789") == "" {
 		return errors.New("proxy names cannot be empty, numeric or start with '-'")
 	}
@@ -133,7 +137,7 @@ func (f fileConfig) resolveProxy(explicit, protocol string) (key, source string,
 func (f fileConfig) editProxy(key, url, server, identity, hosts string) (proxySpec, endpoint, error) {
 	spec := f.proxySpec(key)
 	old, oldErr := parseEndpoint(spec, "")
-	spec.URL = url
+	spec.URL = canonicalProxyURL(url)
 	spec.ServerName = cmp.Or(server, spec.ServerName)
 	p, err := parseEndpoint(spec, "")
 	if err != nil {

@@ -36,6 +36,11 @@ func (p endpoint) scope() string {
 	if p.ServerName != "" && !strings.EqualFold(p.ServerName, host) {
 		id += "@" + strings.ToLower(p.ServerName)
 	}
+	// HTTP CONNECT transports share an identity; SOCKS credentials are kept
+	// separate even at the same host:port.
+	if protocolFamily(p.protocol) == "socks" {
+		id = "socks@" + id
+	}
 	return id
 }
 
@@ -186,9 +191,12 @@ func loadProfile(path string) (credential, error) {
 	return profile, nil
 }
 
-func (p endpoint) authorization() (string, error) {
+func (p endpoint) credentialBytes(useEnv, require bool) ([]byte, error) {
 	scope := p.scope()
-	raw := environmentAuth()
+	raw := ""
+	if useEnv {
+		raw = environmentAuth()
+	}
 	if raw == "" {
 		raw = p.ProxyAuth
 		if p.globalAuth && strings.HasPrefix(raw, globalPrefix) {
@@ -199,26 +207,33 @@ func (p endpoint) authorization() (string, error) {
 	if raw == "" {
 		path, err := profilePath(scope)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		entry, err := loadProfile(path)
 		if errors.Is(err, os.ErrNotExist) {
-			if p.RequireAuth {
-				return "", errors.New("run ssh-ferry auth set or set PROXY_AUTH for this proxy")
+			if require && p.RequireAuth {
+				return nil, errors.New("run ssh-ferry auth set or set PROXY_AUTH for this proxy")
 			}
-			return "", nil
+			return nil, nil
 		}
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if entry.Proxy != scope {
-			return "", errors.New("unexpected credential profile")
+			return nil, errors.New("unexpected credential profile")
 		}
 		raw = entry.Token
 	}
-	plain, err := decodeCredential(scope, raw)
+	return decodeCredential(scope, raw)
+}
+
+func (p endpoint) authorization() (string, error) {
+	plain, err := p.credentialBytes(true, true)
 	if err != nil {
 		return "", err
+	}
+	if plain == nil {
+		return "", nil
 	}
 	defer clear(plain)
 	return "Basic " + base64.StdEncoding.EncodeToString(plain), nil

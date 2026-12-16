@@ -16,6 +16,8 @@ func TestHelp(t *testing.T) {
 		{"auth --help", "token alice"}, {"token --help", "--from-env"}, {"help check", "--mode direct"},
 		{"check --help", "--check"}, {"help cache", "cache clear HOST"}, {"cache --help", "adaptive"},
 		{"help options", "--direct-timeout"}, {"proxy --help", "ssh://"}, {"help proxy", "ferry://"},
+		{"help proxy", "socks5://"}, {"help rm", "rm NAME"}, {"help export", "--password-stdin"},
+		{"help import", "--replace"}, {"help rename", "rename OLD NEW"},
 	} {
 		var out, log bytes.Buffer
 		if err := run(strings.Fields(tc.command), nil, &out, &log); err != nil || log.Len() != 0 || !strings.Contains(out.String(), tc.want) || strings.Contains(out.String(), "private-placeholder") {

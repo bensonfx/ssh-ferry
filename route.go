@@ -52,7 +52,7 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 				enable = hint.row.Proxy
 				delay = 0
 			}
-			if !localOnly && c.proxy.protocol != "ssh" && c.preconnect && enable {
+			if !localOnly && protocolFamily(c.proxy.protocol) == "http" && c.preconnect && enable {
 				prep, stop := context.WithDeadline(ctx, deadline.Add(c.connectTimeout))
 				defer stop()
 				timer, warm = c.preconnectAfter(prep, delay)
@@ -79,10 +79,13 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 	logger.Printf("proxy=%s protocol=%s", c.proxy.addr, c.proxy.protocol)
 	var conn tunnel
 	var err error
-	via := "ssh"
-	if c.proxy.protocol == "ssh" {
+	via := c.proxy.protocol
+	switch protocolFamily(c.proxy.protocol) {
+	case "ssh":
 		conn, err = c.proxy.jump(setup, target)
-	} else {
+	case "socks":
+		conn, err = c.proxy.socksConnect(setup, target)
+	default:
 		conn, via, err = c.connectHTTP(setup, target, logger, warm)
 	}
 	if err != nil {

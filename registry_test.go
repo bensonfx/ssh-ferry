@@ -15,7 +15,7 @@ import (
 
 func TestAliasRules(t *testing.T) {
 	isolated(t)
-	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "a/b", "x:y", "a b", "be*", "^beta$"} {
+	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "rm", "rename", "export", "import", "a/b", "x:y", "a b", "be*", "^beta$"} {
 		for _, args := range [][]string{{"proxy", "set", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--name", name, "example.org:443"}} {
 			if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err == nil {
 				t.Errorf("accepted %v", args)
@@ -111,6 +111,7 @@ func TestEndpointIdentityChanges(t *testing.T) {
 	}{
 		{"http3://proxy.example", "", true},
 		{"ferry://proxy.example", "other.example", false},
+		{"socks5://proxy.example", "", false},
 		{"https://proxy.example:8443", "", false},
 		{"https://elsewhere.example", "", false},
 	} {
@@ -122,6 +123,20 @@ func TestEndpointIdentityChanges(t *testing.T) {
 	jump, _, err := f.editProxy("jump", "ssh://new@jump.example", "", "", "")
 	if err != nil || jump.IdentityFile != "" || jump.KnownHosts != "" {
 		t.Fatal("SSH account change kept old key paths")
+	}
+	socks := fileConfig{Proxies: map[string]proxySpec{"sock": {URL: "socks5://proxy.example", ProxyAuth: "old"}}}
+	for _, tc := range []struct {
+		url  string
+		keep bool
+	}{
+		{"socks5h://proxy.example", true},
+		{"socks5://proxy.example:1081", false},
+		{"https://proxy.example", false},
+	} {
+		spec, _, err := socks.editProxy("sock", tc.url, "", "", "")
+		if err != nil || (spec.ProxyAuth != "") != tc.keep {
+			t.Fatal(tc, err)
+		}
 	}
 }
 
@@ -237,7 +252,7 @@ func TestPublishedExamples(t *testing.T) {
 // Public examples must use reserved documentation hosts. Keep the policy
 // independent of the operator's own network, even in the test fixtures.
 func TestPublicGuideEndpoints(t *testing.T) {
-	pattern := regexp.MustCompile(`(?:https|h2|h3|http3|ferry|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
+	pattern := regexp.MustCompile(`(?:https|http2|http3|h2|h3|ferry|socks5|socks5h|ssh)://(?:[a-zA-Z0-9_-]+@)?([a-zA-Z0-9_.-]+)`)
 	for _, file := range []string{"README.md", "AGENTS.md", "help.go", ".github/workflows/ci.yml"} {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -270,5 +285,34 @@ func TestHTTP3PublicURL(t *testing.T) {
 		if err != nil || p.protocol != "h3" || p.displayURL() != url {
 			t.Fatal("HTTP/3 override", err)
 		}
+	}
+}
+
+func TestLegacySchemeURLsStayReadableAndNewOnesUseStandardScheme(t *testing.T) {
+	isolated(t)
+	path := writeFile(t, "config.json", []byte(`{"proxies":{"edge":{"url":"h3://proxy.example.com"},"data":{"url":"h2://proxy.example.com"}}}`))
+	t.Setenv("SSH_PROXY_CONFIG", path)
+	var out bytes.Buffer
+	if err := run([]string{"list", "--json"}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"url":"http3://proxy.example.com:443"`) || !strings.Contains(out.String(), `"url":"http2://proxy.example.com:443"`) {
+		t.Fatal("legacy URL display was not normalized", out.String())
+	}
+	if err := run([]string{"add", "old2", "h2://second.example.com"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"add", "old3", "h3://third.example.com"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var f fileConfig
+	if err := readConfig(path, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.Proxies["old2"].URL != "http2://second.example.com" || f.Proxies["old3"].URL != "http3://third.example.com" {
+		t.Fatal("new nodes were not saved with standard schemes", f.Proxies)
+	}
+	if f.Proxies["edge"].URL != "h3://proxy.example.com" || f.Proxies["data"].URL != "h2://proxy.example.com" {
+		t.Fatal("normal add rewrote unrelated legacy nodes", f.Proxies)
 	}
 }

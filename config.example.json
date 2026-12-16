@@ -21,6 +21,10 @@
       "url": "ferry://backup.example.com:443",
       "require_auth": true
     },
+    "socks": {
+      "url": "socks5h://socks.example.com:1080",
+      "require_auth": true
+    },
     "jump": {
       "url": "ssh://user@jump.example.com:22",
       "known_hosts": "~/.ssh/known_hosts"

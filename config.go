@@ -200,10 +200,14 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 		return
 	}
 	c.proxyName, c.proxySource, c.proxy, err = f.resolveProxy(proxy, o.protocol)
-	if err == nil && c.proxy.protocol != "ssh" {
-		c.proxy.userAgent = cmp.Or(o.userAgent, f.UserAgent)
-		if err = validateUserAgent(c.proxy.userAgent); err != nil {
-			return c, err
+	if err == nil {
+		if protocolFamily(c.proxy.protocol) == "http" {
+			c.proxy.userAgent = cmp.Or(o.userAgent, f.UserAgent)
+			if err = validateUserAgent(c.proxy.userAgent); err != nil {
+				return c, err
+			}
+		} else {
+			c.preconnect = false
 		}
 	}
 	if c.mode == "auto" && errors.Is(err, errNoProxy) {
@@ -251,35 +255,38 @@ func parseEndpoint(s proxySpec, override string) (endpoint, error) {
 	if err != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return endpoint{}, errors.New("invalid proxy URL")
 	}
-	if u.Scheme == "h3" {
-		return endpoint{}, errors.New("replace h3:// with http3:// in the proxy URL")
+	scheme, ok := normalizeProtocol(u.Scheme)
+	if !ok {
+		if u.Scheme == "socks" || u.Scheme == "socks4" || u.Scheme == "socks4a" {
+			return endpoint{}, errors.New("SOCKS proxies require socks5:// or socks5h://")
+		}
+		return endpoint{}, errors.New("unsupported proxy protocol")
 	}
-	// Preserve the existing --protocol h3 and SSH_PROXY_PROTOCOL=h3 overrides.
-	if override == "h3" {
-		override = "http3"
-	}
-	proto := cmp.Or(override, u.Scheme)
-	if (proto == "ssh") != (u.Scheme == "ssh") {
-		return endpoint{}, errors.New("SSH requires an ssh://user@host endpoint")
-	}
-	for _, name := range []string{u.Scheme, proto} {
-		switch name {
-		case "https", "ferry", "h2", "http3", "ssh":
-		default:
+	proto := scheme
+	if override != "" {
+		proto, ok = normalizeProtocol(override)
+		if !ok {
 			return endpoint{}, errors.New("unsupported proxy protocol")
 		}
-	}
-	if proto == "http3" {
-		proto = "h3"
+		if protocolFamily(proto) != protocolFamily(scheme) {
+			if scheme == "ssh" || proto == "ssh" {
+				return endpoint{}, errors.New("SSH requires an ssh://user@host endpoint")
+			}
+			return endpoint{}, errors.New("protocol override does not match proxy URL scheme")
+		}
 	}
 	port := u.Port()
 	if bare && port == "" {
 		return endpoint{}, errors.New("unknown proxy alias, expected HOST:PORT or a URL")
 	}
 	if port == "" {
-		port = "443"
-		if proto == "ssh" {
+		switch protocolFamily(proto) {
+		case "ssh":
 			port = "22"
+		case "socks":
+			port = "1080"
+		default:
+			port = "443"
 		}
 	}
 	if _, hasPassword := u.User.Password(); hasPassword || (u.User != nil && proto != "ssh") {
@@ -293,6 +300,57 @@ func parseEndpoint(s proxySpec, override string) (endpoint, error) {
 		return endpoint{}, err
 	}
 	return endpoint{proxySpec: s, protocol: proto, addr: addr, user: u.User.Username()}, nil
+}
+
+// Accept standard scheme names and the short historical spellings. The
+// transport name stays h2/h3 so ALPN diagnostics remain stable.
+func normalizeProtocol(name string) (string, bool) {
+	switch name {
+	case "https", "ferry", "ssh", "socks5", "socks5h":
+		return name, true
+	case "http2", "h2":
+		return "h2", true
+	case "http3", "h3":
+		return "h3", true
+	default:
+		return "", false
+	}
+}
+
+func protocolFamily(protocol string) string {
+	switch protocol {
+	case "ssh":
+		return "ssh"
+	case "socks5", "socks5h":
+		return "socks"
+	default:
+		return "http"
+	}
+}
+
+func canonicalProxyScheme(scheme string) string {
+	switch scheme {
+	case "h2":
+		return "http2"
+	case "h3":
+		return "http3"
+	default:
+		return scheme
+	}
+}
+
+// Keep user-provided URLs intact except for the scheme spelling, which is
+// normalized when a node is explicitly added or updated.
+func canonicalProxyURL(raw string) string {
+	i := strings.Index(raw, "://")
+	if i <= 0 {
+		return raw
+	}
+	scheme := canonicalProxyScheme(raw[:i])
+	if scheme == raw[:i] {
+		return raw
+	}
+	return scheme + raw[i:]
 }
 
 func managementConfig(explicit string) (string, fileConfig, error) {

@@ -78,12 +78,22 @@ func TestConfig(t *testing.T) {
 
 func TestValidation(t *testing.T) {
 	isolated(t)
-	p, err := parseEndpoint(proxySpec{URL: "http3://proxy.example.com"}, "")
-	if err != nil || p.protocol != "h3" || p.addr != "proxy.example.com:443" {
-		t.Fatalf("http3 URL was not normalized: %+v %v", p, err)
+	for _, tc := range []struct{ url, protocol, display string }{
+		{"http3://proxy.example.com", "h3", "http3://proxy.example.com:443"},
+		{"h3://proxy.example.com", "h3", "http3://proxy.example.com:443"},
+		{"http2://proxy.example.com", "h2", "http2://proxy.example.com:443"},
+		{"h2://proxy.example.com", "h2", "http2://proxy.example.com:443"},
+	} {
+		p, err := parseEndpoint(proxySpec{URL: tc.url}, "")
+		if err != nil || p.protocol != tc.protocol || p.addr != "proxy.example.com:443" || p.displayURL() != tc.display {
+			t.Fatalf("%s URL was not normalized: %+v %v", tc.url, p, err)
+		}
 	}
-	if _, err := parseEndpoint(proxySpec{URL: "h3://proxy.example.com"}, ""); err == nil {
-		t.Fatal("legacy h3 URL scheme must be rejected")
+	for _, override := range []string{"h2", "http2"} {
+		p, err := parseEndpoint(proxySpec{URL: "https://proxy.example.com"}, override)
+		if err != nil || p.protocol != "h2" || p.displayURL() != "http2://proxy.example.com:443" {
+			t.Fatal("HTTP/2 override", override, err)
+		}
 	}
 	for _, bad := range []string{"ftp://example.org", "host", "host:0", "host:65536", "ssh://example.org", "https://u:secret@host", "http://h", "h2://h/path", "http3://host:", "ssh://u:pwd@host", "http://bad\nrequest", "https://host?attr=a"} {
 		_, err := parseEndpoint(proxySpec{URL: bad}, "")

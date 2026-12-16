@@ -1,6 +1,6 @@
 # ssh-ferry
 
-给 OpenSSH 用的单文件 `ProxyCommand`。自动模式优先直连可达的内网目标，必要时经 HTTPS、HTTP/2、HTTP/3 或 SSH 跳板转发。OpenSSH 继续负责目标服务器的主机密钥校验、登录和会话管理。
+给 OpenSSH 用的单文件 `ProxyCommand`。自动模式优先直连可达的内网目标，必要时经 HTTPS、HTTP/2、HTTP/3、SOCKS5 或 SSH 跳板转发。OpenSSH 继续负责目标服务器的主机密钥校验、登录和会话管理。
 
 ## 快速开始
 
@@ -50,7 +50,7 @@ ssh-ferry status
 
 ### 3. 验证连接并配置 SSH
 
-将 `10.20.0.8`、端口和用户名换成自己的。第一条测试自动选路，第二条强制测试代理，第三条实际登录。检查显示 `via=direct` 代表直连，`via=https`、`h2`、`h3` 或 `ssh` 代表中转。
+将 `10.20.0.8`、端口和用户名换成自己的。第一条测试自动选路，第二条强制测试代理，第三条实际登录。检查显示 `via=direct` 代表直连，`via=https`、`h2`、`h3`、`socks5`、`socks5h` 或 `ssh` 代表中转。
 
 ```sh
 ssh-ferry --check 10.20.0.8 22
@@ -107,6 +107,10 @@ ssh-ferry 2                        # 选择当前列表中的第 2 项
 ssh-ferry -                        # 切回上一个节点
 ssh-ferry status                   # 查看当前模式、有效代理和配置路径
 ssh-ferry check 10.20.0.8          # 强制通过当前代理建立到目标 22 端口的隧道
+ssh-ferry rm backup                # 删除节点；必要时清空默认选择
+ssh-ferry rename backup bak        # 修改节点名称，保留凭据和选择
+ssh-ferry export proxies.json      # 导出节点和已保存凭据（默认加密）
+ssh-ferry import proxies.json      # 导入节点和凭据，不改变当前默认
 ```
 
 不带参数等同于 `ssh-ferry list`。首次使用列表为空。没有配置代理时，自动模式仍可直连允许的内网目标。需要中转时会提示先配置代理，不会向任何预设地址发送请求。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list --json` 和 `status --json` 适合脚本读取，不会输出代理凭据或发起网络连接。
@@ -123,13 +127,13 @@ ssh-ferry [选项] HOST PORT [中转别名 | HOST:PORT | URL]
 | --- | --- |
 | `--mode auto` | 默认。解析目标，只直连 RFC 1918、IPv6 ULA、回环或额外允许的网段。公网、解析失败或内网建连失败时使用中转。 |
 | `--mode direct` | 强制直连，不使用中转。 |
-| `--mode proxy` | 强制中转，原样传递目标主机名，跳过本地目标解析。 |
+| `--mode proxy` | 强制中转。HTTP 代理和 `socks5h` 传递目标主机名，`socks5` 在本地解析目标。 |
 
-自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 150 ms 预算内。首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，地址由中转端解释。
+自动模式将目标解析和多个地址的 TCP 尝试限制在同一个 150 ms 预算内。首个成功的套接字直接承载 SSH 数据。自动模式下，localhost 和已解析到回环的目标只会尝试回环连接。明确指定 `proxy` 时，HTTP 代理和 `socks5h` 由中转端解释目标地址；`socks5` 仍在本机解析目标，需要远端 DNS 时请使用 `socks5h` 或 HTTP 代理。
 
 自动直连和 HTTP 代理握手采用 Happy Eyeballs 式调度。解析结果去重后，从首选地址族开始交替尝试 IPv6 和 IPv4，保留同族内的原顺序。下一次尝试最多等 100 ms，失败则立即补位，每种传输最多并发 4 个地址。`ferry://` 的 QUIC 和 TCP/TLS 共用一次代理地址解析。
 
-默认开启代理预连接。未命中选路缓存时，非回环目标解析完成且剩余直连预算超过 75 ms 时，如果进入最后 75 ms 仍未连上，就提前与 HTTP 代理握手。直连成功会关闭预连接。代理可能看到客户端 IP 和握手时间，只有直连失败才会发送目标和认证。使用 `--preconnect=false` 或在 JSON 设置 `"preconnect": false` 可关闭。强制直连和 SSH 跳板不做预连接。
+默认开启代理预连接。未命中选路缓存时，非回环目标解析完成且剩余直连预算超过 75 ms 时，如果进入最后 75 ms 仍未连上，就提前与 HTTP 代理握手。直连成功会关闭预连接。代理可能看到客户端 IP 和握手时间，只有直连失败才会发送目标和认证。使用 `--preconnect=false` 或在 JSON 设置 `"preconnect": false` 可关闭。强制直连、SSH 跳板和 SOCKS5 不做预连接。
 
 确定始终需要中转的主机可以设置 `ProxyCommand ssh-ferry --mode proxy %h %p`，省去本地解析和直连尝试。慢速 VPN 或 DNS 需要更多时间时，使用 `--direct-timeout 800ms` 增加预算。
 
@@ -139,14 +143,16 @@ TCP 成功只能说明端口可达。不同网络可能复用相同的内网地�
 | --- | --- |
 | 省略或本地别名 | 省略时读取环境变量或已选节点。别名须先在本机设置。 |
 | `proxy.example.com:443` 或 `https://proxy.example.com` | TLS 上的 HTTP/1.1 CONNECT |
-| `h2://proxy.example.com` | 要求 ALPN 协商 HTTP/2 |
-| `http3://proxy.example.com` | QUIC 上的 HTTP/3 CONNECT，要求中转支持 UDP 和 CONNECT |
+| `http2://proxy.example.com`（兼容 `h2://`） | 要求 ALPN 协商 HTTP/2 |
+| `http3://proxy.example.com`（兼容 `h3://`） | QUIC 上的 HTTP/3 CONNECT，要求中转支持 UDP 和 CONNECT |
 | `ferry://proxy.example.com` | 先尝试 QUIC 握手，200 ms 后加入 TCP/TLS 竞速。TLS 可协商 h2 或 HTTP/1.1。 |
+| `socks5://proxy.example.com` | SOCKS5，本地解析目标域名，默认端口 1080 |
+| `socks5h://proxy.example.com` | SOCKS5，把目标域名交给代理解析，默认端口 1080 |
 | `ssh://user@jump.example.com:22` | SSH 跳板的 `direct-tcpip` 通道 |
 
-从 v0.3.0 升级时，请将配置文件、环境变量和 SSH 命令中的旧 URL 前缀 `h3://` 改为 `http3://`。相同代理地址和身份可沿用原凭据。`--protocol http3` 和 `SSH_PROXY_PROTOCOL=http3` 也支持原有短名 `h3`，诊断仍显示 `via=h3`。
+推荐使用 `http2://`、`http3://` 作为标准写法；旧的 `h2://`、`h3://` 继续兼容读取和执行。通过 `add`、`setup` 保存节点时会统一写成标准写法，普通连接和查询不会改写已有配置。`--protocol` 和 `SSH_PROXY_PROTOCOL` 同时接受 `http2`/`http3` 与旧短名 `h2`/`h3`，诊断仍显示 `via=h2`、`via=h3`。HTTP/2、HTTP/3 和 HTTP/1.1 使用相同的代理凭据；SOCKS5 使用独立的凭据身份。
 
-`--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址。
+`--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址，SOCKS5 必须明确写成 `socks5://` 或 `socks5h://`。SOCKS5 使用 RFC 1929 用户名/密码认证，认证失败或目标拒绝不会重试到其他协议。
 
 ```sh
 ssh-ferry --check --debug 10.20.0.8 22 work
@@ -179,13 +185,15 @@ ssh-ferry check --debug 10.20.0.8 2222 office
 
 `check` 总是经过代理，默认目标端口为 22。显示 `tunnel ready` 说明已为该目标成功建立隧道。`via=h3`、`via=h2`、`via=https` 分别表示本次使用了 HTTP/3、HTTP/2、TLS 上的 HTTP/1.1。这个结果只说明本次成功的路径。要验证某一种传输可单独运行 `ssh-ferry check --protocol http3 10.20.0.8 22 office`。指定 `--protocol ferry` 也能临时让已有 HTTPS 节点自动协商。
 
+`via=socks5`、`via=socks5h` 表示经 SOCKS5 中转，两种写法只影响目标域名在哪里解析。`socks5` 会向本地解析器查询目标，再由代理连接该 IP；`socks5h` 把域名发给代理。自动模式为了判断能否直连会先解析目标；需要避免本地 DNS 查询时使用 `--mode proxy` 和 `socks5h`。SOCKS5 不发送 HTTP CONNECT，也不使用 User-Agent。
+
 HTTP 握手成功后，中转还需允许 CONNECT、通过代理认证并能访问目标。若已协商 h3 但代理返回 405，程序会指出 h3 上的 CONNECT 被拒绝。此时可单独检查 `--protocol https`。407 表示需要核对代理认证，502 通常表示代理无法连接目标。代理端记录日志时请隐藏 `Proxy-Authorization`，其中的 Basic 认证值可还原出密码。
 
 `--check` 则遵循当前路由策略，实际建立并关闭 TCP 连接或隧道。使用 SSH 跳板时会认证跳板，不登录最终目标。诊断信息写入 stderr。正常转发时 stdout 只包含隧道数据。
 
 ## 中转认证
 
-HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。加密包在客户端解密。代理必须能验证原有账号密码。不要在 URL、命令行参数、JSON 配置或仓库中存放密码。
+HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。SOCKS5 使用 RFC 1929 用户名/密码认证，复用同一套加密保存的 `username:password` 凭据。加密包在客户端解密。代理必须能验证原有账号密码。不要在 URL、命令行参数、JSON 配置或仓库中存放密码。SOCKS5 的用户名和密码需为 1–255 字节，且不能通过 URL 传递。
 
 ### 给其他人生成凭据
 
@@ -198,7 +206,7 @@ HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。加�
 
 生成命令只在本地计算并将一行密文写入标准输出，不连接代理、不保存用户名、密码或解锁密钥，也不改变管理员的默认节点。直接运行 `ssh-ferry token` 会使用当前生效的代理。兼容 `ssh-ferry token alice work`，这种写法会在命令历史中留下用户名。为自己保存账号请用 `auth set`。接收方用 `setup` 配置后，由接收方机器保存密文和解锁记录。
 
-使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。比如管理员运行 `ssh-ferry token alice proxy.example.com:443`，接收方运行 `ssh-ferry setup office ferry://proxy.example.com:443`。协议可以在同一节点的 HTTPS、H2 和 H3 之间切换。
+使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。比如管理员运行 `ssh-ferry token alice proxy.example.com:443`，接收方运行 `ssh-ferry setup office ferry://proxy.example.com:443`。协议可以在同一节点的 HTTPS、HTTP/2 和 HTTP/3 之间切换；SOCKS5 使用独立的凭据身份，不在 HTTP 与 SOCKS5 之间自动沿用，`socks5` 与 `socks5h` 之间可共享。
 
 `sf1:` 使用 Argon2id（64 MiB、3 轮、并行度 4、随机 16 字节盐）从解锁口令派生密钥，使用 AES-256-GCM 和随机 nonce 加密用户名及密码，并绑定代理地址、端口和 TLS 验证名称。新安装只需要解锁一次，不交换公私钥。更换凭据后重新执行 `setup` 即可。
 
@@ -217,6 +225,10 @@ ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 
 - `setup` 会列出可用节点，直接回车选择保存的默认项（未配置时请输入代理地址）。临时的 `SSH_PROXY_SERVER` 不会替换这个保存目标。也可以输入编号、别名、`HOST:PORT` 或 URL。已有凭据时回车可保留。粘贴旧 Base64 凭据会先在本机加密再保存。
 - `add NAME URL` 新增或更新节点，保留当前默认选择。新别名只允许字母、数字、点、下划线和短横线，不能用纯数字、命令名或以短横线开头。`setup NAME URL` 同时设置凭据并选为默认。旧写法 `proxy set`、`proxy use`、`proxy list`、`setup --name` 和 `auth token --user` 仍然可用。
+- `rm NAME` 按完整名称删除节点及节点内嵌凭据。若它正是默认或上一次选择，会清空对应引用，不会自动选择其他节点；独立保存的 `auth` 凭据文件不自动删除。
+- `rename OLD NEW` 修改节点名称，保留节点配置、凭据和默认/上一次选择引用。新名称不能已存在、为纯数字或命令名。
+- `export FILE` 导出节点定义和已保存凭据。默认用隐藏输入的密码加密（至少 12 个字符），可用 `--password-stdin` 供自动化使用；`--plain` 才会写出明文并给出警告。已有文件默认不覆盖，使用 `--force` 才覆盖。导出不会写入默认选择、模式、缓存、本机主密钥、解锁记录或环境变量中的 `PROXY_AUTH`，SSH 跳板只导出路径而不导出私钥。导出文件不会覆盖 `config.json`。
+- `import FILE` 先完整解密并校验所有节点和凭据，再原子写入配置，并用本机密钥重新加密凭据；不会保存明文，也不会改变当前默认选择。默认遇到同名节点会整份拒绝，使用 `--replace` 才覆盖同名节点。已锁定的 `sf1` 凭据需要先执行 `auth unlock` 才能导出。
 - TLS 使用系统信任库。显式设置 `SSL_CERT_FILE` 时会使用该 PEM 文件中的 CA。通过 IP 访问使用域名证书的代理时，双方可先执行 `ssh-ferry proxy set --server-name proxy.example.com office https://192.0.2.10:443`，再用 `office` 生成或导入凭据。证书必须匹配，程序没有关闭校验的选项。
 - SSH 跳板使用 `SSH_AUTH_SOCK`，或通过 `--identity-file` 指定未加密私钥。加密私钥请先加入 SSH Agent。跳板主机密钥默认从 `~/.ssh/known_hosts` 验证，可通过 `--known-hosts` 覆盖。目标主机继续由 OpenSSH 验证。
 

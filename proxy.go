@@ -117,12 +117,10 @@ func certificateError(err error) bool {
 // sent until the winning transport is known. Never replay a CONNECT.
 func (c config) choose(ctx context.Context, cfg *tls.Config) (*transport, error) {
 	p := c.proxy
-	host, port, _ := net.SplitHostPort(p.addr)
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	addresses, err := resolveProxyAddresses(ctx, p.addr)
 	if err != nil {
 		return nil, err
 	}
-	addresses := interleave(ips, port)
 	if p.protocol != "ferry" {
 		return handshake(ctx, cfg, p.protocol, addresses)
 	}
@@ -171,6 +169,18 @@ func (c config) choose(ctx context.Context, cfg *tls.Config) (*transport, error)
 			}
 		}
 	}
+}
+
+func resolveProxyAddresses(ctx context.Context, addr string) ([]string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	return interleave(ips, port), nil
 }
 
 type handshakeResult struct {

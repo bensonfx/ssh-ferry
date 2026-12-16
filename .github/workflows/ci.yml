@@ -96,7 +96,7 @@ jobs:
           cat > "$RUNNER_TEMP/guide.md" <<'EOF'
           ## 快速开始
 
-          从 v0.3.0 升级请把代理 URL 的 `h3://` 改成 `http3://`。可用 `ssh-ferry proxy user-agent` 查看 HTTP CONNECT 的 User-Agent。
+          HTTP/2、HTTP/3 推荐使用 `http2://`、`http3://`，旧写法 `h2://`、`h3://` 继续兼容。新增 SOCKS5/SOCKS5H 代理支持，以及 `rm`、`rename`、`export`、`import` 管理命令。可用 `ssh-ferry proxy user-agent` 查看 HTTP CONNECT 的 User-Agent。
 
           请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
 

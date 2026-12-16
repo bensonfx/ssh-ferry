@@ -30,6 +30,10 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   ssh-ferry list                    列出节点和编号，不带参数也可查看
   ssh-ferry status                  查看当前模式、代理和配置文件路径
   ssh-ferry work                    切换节点，也可用编号或 - 切回上一个
+  ssh-ferry rm NAME                 删除节点，必要时清空默认选择
+  ssh-ferry rename OLD NEW          修改节点名称，保留凭据和选择
+  ssh-ferry export FILE             导出节点和已保存凭据（默认加密）
+  ssh-ferry import FILE             导入节点，不改变当前默认选择
   ssh-ferry auth upgrade            升级旧 Base64，保留默认节点
   ssh-ferry setup --from-env work   导入旧 PROXY_AUTH 并选中 work
   ssh-ferry add work ferry://proxy.example.com:443   添加自建节点
@@ -41,7 +45,7 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
 
 连接选项放在 HOST 前，如 ProxyCommand ssh-ferry --mode proxy %h %p
   --mode auto|direct|proxy          自动选路（默认）、仅直连、仅中转
-  --protocol ferry|https|h2|http3|ssh  ferry 竞速 QUIC 和 TCP/TLS 握手
+  --protocol https|http2|http3|ferry|socks5|socks5h|ssh  中转传输，兼容 h2/h3
   --user-agent VALUE               仅本次 HTTP CONNECT 覆盖 User-Agent
   --cache safe|adaptive|off         默认 safe，可用 --no-cache 临时绕过
   --debug                           在 stderr 显示路径和耗时，不影响 SSH 数据
@@ -64,6 +68,10 @@ const setupHelp = `ssh-ferry setup [选项] [节点名] [代理地址]
 const proxyHelp = `ssh-ferry list [--json]       列出节点，* 为默认，- 为上一次选择
 ssh-ferry status [--json]     查看生效配置
 ssh-ferry add NAME URL        添加或更新节点，保留原默认选择
+ssh-ferry rm NAME             删除节点；若为默认项则清空选择，不自动改选
+ssh-ferry rename OLD NEW      修改名称，保留节点配置、凭据和选择
+ssh-ferry export FILE         导出节点和已保存凭据（默认加密）
+ssh-ferry import FILE         导入节点和凭据，不改变当前默认选择
 ssh-ferry NAME | NUMBER | -   按完整名称或编号切换或返回上一节点
 
 别名须精确匹配，不能使用纯数字、命令名或以 - 开头。
@@ -75,6 +83,14 @@ ssh-ferry status 显示当前代理和选择来源。
   ssh-ferry work
   ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
   ssh-ferry proxy use jump
+  ssh-ferry rm backup
+  ssh-ferry rename office work
+
+删除和改名按完整名称匹配，不接受编号。导入默认拒绝同名冲突，
+使用 --replace 才覆盖同名节点；导出默认拒绝覆盖已有文件，使用 --force 才覆盖。
+导出/导入默认用隐藏输入的密码加密，非交互可加 --password-stdin。
+--plain 导出不加密并会警告。导出不包含默认选择、缓存、本机主密钥和解锁记录，
+SSH 跳板只导出路径，不导出私钥。导入会先完整校验，再用本机密钥重新加密凭据。
 
 HTTP CONNECT 的 User-Agent 默认包含程序版本和平台，所有 HTTP 代理共用。
   ssh-ferry proxy user-agent                   查看当前值
@@ -82,7 +98,10 @@ HTTP CONNECT 的 User-Agent 默认包含程序版本和平台，所有 HTTP 代�
   ssh-ferry proxy user-agent --reset           删除覆盖，恢复动态默认值
   ssh-ferry check --user-agent "Example/2.0" host.example.com 22  仅本次覆盖
 
-支持 https://、h2://、http3://、ferry:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
+支持 https://、http2://（兼容 h2://）、http3://（兼容 h3://）、ferry://、
+socks5://、socks5h:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
+socks5:// 在本地解析目标，socks5h:// 把域名交给代理解析，默认端口 1080。
+SOCKS5 使用 RFC 1929 用户名/密码，复用加密保存的代理凭据；凭据身份与 HTTP 代理分开。
 ferry:// 在 HTTP/3 与 TLS（HTTP/2 或 HTTP/1.1）之间协商，只发送一次 CONNECT。
 用 --server-name 指定 TLS 验证名。SSH 跳板可用 Agent 和 --known-hosts。
 需要同时保存凭据并切换时请用 ssh-ferry setup NAME URL。`
@@ -114,7 +133,7 @@ ssh-ferry --check [选项] HOST PORT [代理]  遵循当前选路策略
   ssh-ferry check --protocol ferry 10.20.0.8 22 work
   ssh -o 'ProxyCommand=ssh-ferry --debug %h %p' alice@10.20.0.8
 
-via=direct 表示直连，via=https、h2、h3 或 ssh 表示中转。
+via=direct 表示直连，via=https、h2、h3、socks5、socks5h 或 ssh 表示中转。
 两种检查均绕过缓存，不登录目标。验证真实登录和缓存命中请用最后一条命令。
 407 请检查代理凭据，502 请检查代理到目标的连通性。`
 
@@ -140,7 +159,7 @@ func showHelp(out io.Writer, topic string) error {
 		text = overview
 	case "setup":
 		text = setupHelp
-	case "proxy", "list", "status", "add":
+	case "proxy", "list", "status", "add", "rm", "rename", "export", "import":
 		text = proxyHelp
 	case "token":
 		text = tokenHelp
