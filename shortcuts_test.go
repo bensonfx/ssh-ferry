@@ -26,8 +26,7 @@ func TestRejectAutoProtocol(t *testing.T) {
 	const oldURL = "auto://proxy.example.org"
 	for _, args := range [][]string{
 		{"add", "office", oldURL},
-		{"setup", "--token-stdin", oldURL},
-		{"proxy", "use", oldURL},
+		{"setup", "office", oldURL},
 	} {
 		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "unsupported proxy protocol") {
 			t.Fatalf("expected rejection for %v, got %v", args, err)
@@ -99,7 +98,6 @@ func TestProxyShortcuts(t *testing.T) {
 	}
 	t.Setenv("SSH_PROXY_SERVER", "delta")
 	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
-	t.Setenv("PROXY_AUTH", "private-placeholder")
 	var status map[string]string
 	if err := json.Unmarshal([]byte(runCLI("status", "--json")), &status); err != nil || status["proxy"] != "delta" || status["url"] != "ferry://delta.example.com:443" {
 		t.Fatal(status, err)
@@ -114,17 +112,20 @@ func TestShortTokenSetup(t *testing.T) {
 	isolated(t)
 	code := writeFile(t, "code", []byte("sample secure setup code"))
 	var token, log bytes.Buffer
-	if err := run([]string{"token", "--password-stdin", "--code-file", code, "test-user", "proxy.example.org:443"}, strings.NewReader("only-a-test"), &token, &log); err != nil {
+	if err := run([]string{"token", "--proxy", "ferry://proxy.example.org", "--user", "test-user", "--password-stdin", "--code-file", code}, strings.NewReader("only-a-test\n"), &token, &log); err != nil {
 		t.Fatal(err)
 	}
 	raw := strings.TrimSpace(token.String())
 	if !strings.HasPrefix(raw, tokenPrefix) {
 		t.Fatal("missing token")
 	}
-	if err := run([]string{"setup", "--token-stdin", "--code-file", code, "office", "ferry://proxy.example.org"}, &token, io.Discard, &log); err != nil {
+	if err := run([]string{"add", "office", "ferry://proxy.example.org"}, nil, io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
-	c, err := loadConfig(options{}, "")
+	if err := run([]string{"auth", "import", "office", "--token-stdin", "--code-file", code}, strings.NewReader(raw+"\n"), io.Discard, &log); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(options{}, "office")
 	if err != nil || c.proxy.protocol != "ferry" || c.proxy.addr != "proxy.example.org:443" {
 		t.Fatal(err)
 	}
@@ -147,9 +148,9 @@ func TestLegacyHostNames(t *testing.T) {
 	exampleNodes(t)
 	t.Setenv("SSH_PROXY_MODE", "proxy")
 	t.Setenv("PROXY_AUTH", "broken-value")
-	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "add"} {
+	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "add", "rm", "rename", "export", "import", "config", "cache"} {
 		err := run([]string{host, "22"}, nil, io.Discard, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "PROXY_AUTH") {
+		if err == nil || !strings.Contains(err.Error(), "auth set") || strings.Contains(err.Error(), "broken-value") {
 			t.Fatalf("unexpected dispatch for %s: %v", host, err)
 		}
 	}
@@ -175,13 +176,11 @@ func TestSelectionSources(t *testing.T) {
 	}
 	before := cli("status", "--json")
 	for _, name := range []string{"be", "bet", "del", "BETA", "be*", "^beta$"} {
-		for _, args := range [][]string{{name}, {"proxy", "switch", name}} {
-			if err := run(args, nil, io.Discard, io.Discard); err == nil {
-				t.Fatalf("accepted non-exact selection %q", args)
-			}
-			if cli("status", "--json") != before {
-				t.Fatalf("selection or history changed after %q", args)
-			}
+		if err := run([]string{name}, nil, io.Discard, io.Discard); err == nil {
+			t.Fatalf("accepted non-exact selection %q", name)
+		}
+		if cli("status", "--json") != before {
+			t.Fatalf("selection or history changed after %q", name)
 		}
 	}
 	t.Setenv("SSH_PROXY_SERVER", "delta")

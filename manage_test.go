@@ -29,14 +29,14 @@ func TestRemoveProxy(t *testing.T) {
 	if err := run([]string{"rm", "missing"}, nil, io.Discard, &log); err == nil || !strings.Contains(err.Error(), "unknown proxy") {
 		t.Fatal(err)
 	}
-	if err := run([]string{"proxy", "rm", "2"}, nil, io.Discard, &log); err == nil || !strings.Contains(err.Error(), "not a list number") {
+	if err := run([]string{"rm", "--", "2"}, nil, io.Discard, &log); err == nil || !strings.Contains(err.Error(), "not a list number") {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(path)
 	if !bytes.Equal(before, after) {
 		t.Fatal("failed remove modified config")
 	}
-	if err := run([]string{"proxy", "rm", "alpha"}, nil, io.Discard, &log); err != nil {
+	if err := run([]string{"rm", "alpha"}, nil, io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
 	f = fileConfig{}

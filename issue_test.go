@@ -33,13 +33,16 @@ func TestIssuerIsStateless(t *testing.T) {
 			t.Fatal("issuer wrote files", root, err)
 		}
 	}
+	token := output.String()
 	isolated(t)
 	otherCode := writeFile(t, "recipient-code", []byte(pass))
-	args := []string{"setup", "--token-stdin", "--code-file", otherCode, "--server-name", "gateway.example", "custom", "ferry://office.example"}
-	if err := run(args, &output, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"add", "--server-name", "gateway.example", "custom", "ferry://office.example"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	c, err := loadConfig(options{}, "")
+	if err := run([]string{"auth", "import", "custom", "--token-stdin", "--code-file", otherCode}, strings.NewReader(token), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(options{}, "custom")
 	if err != nil || c.proxyName != "custom" {
 		t.Fatal("recipient setup", err)
 	}

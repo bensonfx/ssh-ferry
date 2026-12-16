@@ -10,7 +10,7 @@ import (
 
 func removeProxy(args []string, stderr io.Writer) error {
 	const usage = "usage: ssh-ferry rm [--config PATH] NAME"
-	fs := flag.NewFlagSet("proxy rm", flag.ContinueOnError)
+	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
@@ -56,7 +56,7 @@ func removeProxy(args []string, stderr io.Writer) error {
 
 func renameProxy(args []string, stderr io.Writer) error {
 	const usage = "usage: ssh-ferry rename [--config PATH] OLD NEW"
-	fs := flag.NewFlagSet("proxy rename", flag.ContinueOnError)
+	fs := flag.NewFlagSet("rename", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")

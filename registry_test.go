@@ -15,8 +15,8 @@ import (
 
 func TestAliasRules(t *testing.T) {
 	isolated(t)
-	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "rm", "rename", "export", "import", "a/b", "x:y", "a b", "be*", "^beta$"} {
-		for _, args := range [][]string{{"proxy", "set", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--", name, "example.org:443"}, {"setup", "--token-stdin", "--name", name, "example.org:443"}} {
+	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "rm", "rename", "export", "import", "config", "a/b", "x:y", "a b", "be*", "^beta$"} {
+		for _, args := range [][]string{{"add", "--", name, "example.org:443"}, {"setup", "--", name, "example.org:443"}} {
 			if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err == nil {
 				t.Errorf("accepted %v", args)
 			}
@@ -28,19 +28,14 @@ func TestAliasRules(t *testing.T) {
 	}
 }
 
-func TestSetupUsesSavedDefault(t *testing.T) {
+func TestLegacyCommandsAreGone(t *testing.T) {
 	isolated(t)
-	path := writeFile(t, "config.json", []byte(`{"default_proxy":"beta","previous_proxy":"delta","proxies":{"beta":{"url":"https://beta.example.com"}}}`))
-	t.Setenv("SSH_PROXY_CONFIG", path)
-	t.Setenv("SSH_PROXY_SERVER", "alpha")
-	for _, args := range [][]string{{"setup", "--token-stdin"}, {"setup", "--from-env"}} {
-		t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
-		if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err != nil {
-			t.Fatal(err)
-		}
-		var f fileConfig
-		if err := readConfig(path, &f); err != nil || f.DefaultProxy != "beta" || f.PreviousProxy != "delta" || f.Proxies["alpha"].URL != "" {
-			t.Fatal("override persisted", err)
+	for _, args := range [][]string{
+		{"setup", "--from-env"}, {"setup", "--token-stdin"},
+		{"proxy", "list"}, {"auth", "upgrade"}, {"auth", "token"},
+	} {
+		if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err == nil {
+			t.Fatalf("legacy command accepted: %v", args)
 		}
 	}
 }
@@ -81,13 +76,15 @@ func TestStatusSources(t *testing.T) {
 	exampleNodes(t)
 	t.Setenv("SSH_PROXY_SERVER", "beta")
 	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
-	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
+	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "beta"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
 	var out bytes.Buffer
 	if err := run([]string{"status", "--json"}, nil, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var status map[string]string
-	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["default"] != "alpha" || status["effective"] != "beta" || status["source"] != "SSH_PROXY_SERVER" || status["credential"] != "legacy" || status["cache"] != "safe" {
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["default"] != "alpha" || status["effective"] != "beta" || status["source"] != "SSH_PROXY_SERVER" || status["credential"] != "saved" || status["cache"] != "safe" {
 		t.Fatal(status, err)
 	}
 	out.Reset()
@@ -140,28 +137,6 @@ func TestEndpointIdentityChanges(t *testing.T) {
 	}
 }
 
-func TestSetupOnlyMigratesSelectedCredential(t *testing.T) {
-	isolated(t)
-	raw := base64.StdEncoding.EncodeToString([]byte(testAuth))
-	path := writeFile(t, "config.json", []byte(`{"proxies":{"beta":{"url":"https://beta.example.com","proxy_auth":"`+raw+`"},"delta":{"url":"https://delta.example.com","proxy_auth":"bad"}}}`))
-	t.Setenv("SSH_PROXY_CONFIG", path)
-	if err := run([]string{"setup", "--token-stdin", "beta"}, strings.NewReader("\n"), io.Discard, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	var f fileConfig
-	if err := readConfig(path, &f); err != nil || !strings.HasPrefix(f.Proxies["beta"].ProxyAuth, localPrefix) || f.Proxies["delta"].ProxyAuth != "bad" {
-		t.Fatal("setup scope", err)
-	}
-	before, _ := os.ReadFile(path)
-	if err := run([]string{"auth", "upgrade"}, nil, io.Discard, io.Discard); err == nil {
-		t.Fatal("invalid legacy value accepted")
-	}
-	after, _ := os.ReadFile(path)
-	if !bytes.Equal(before, after) {
-		t.Fatal("failed upgrade modified configuration")
-	}
-}
-
 func TestNoBundledProxies(t *testing.T) {
 	isolated(t)
 	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
@@ -177,16 +152,9 @@ func TestNoBundledProxies(t *testing.T) {
 		t.Fatal("unexpected fallback", err)
 	}
 	for _, args := range [][]string{{"check", "example.invalid"}, {"auth", "upgrade"}, {"token", "--from-env"}, {"setup", "--from-env"}} {
-		if err := run(args, nil, io.Discard, io.Discard); !errors.Is(err, errNoProxy) {
+		if err := run(args, nil, io.Discard, io.Discard); err == nil {
 			t.Fatal(args, err)
 		}
-	}
-	if err := run([]string{"setup", "--from-env", "work", "https://proxy.example.com"}, nil, io.Discard, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	c, err = loadConfig(options{}, "")
-	if err != nil || c.proxyName != "work" || c.proxy.addr != "proxy.example.com:443" {
-		t.Fatal("first setup", err)
 	}
 }
 

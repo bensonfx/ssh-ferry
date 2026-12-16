@@ -139,38 +139,40 @@ func sealLocal(scope string, plain []byte) (string, error) {
 	return localPrefix + base64.RawURLEncoding.EncodeToString(data), nil
 }
 
-func decodeCredential(scope, raw string) ([]byte, error) {
-	var plain []byte
-	var err error
-	if strings.HasPrefix(raw, tokenPrefix) {
-		plain, err = openToken(scope, raw)
-		if err != nil {
-			return nil, err
-		}
-	} else if encoded, ok := strings.CutPrefix(raw, localPrefix); ok {
-		aead, e := localCipher(false)
-		if e != nil {
-			return nil, e
-		}
-		var data []byte
-		data, err = base64.RawURLEncoding.Strict().DecodeString(encoded)
-		if err == nil {
-			plain, err = aead.Open(nil, nil, data, []byte(localPrefix+scope))
-		}
-		if err != nil {
-			return nil, errors.New("credential verification failed, check proxy and key")
-		}
-	} else {
-		plain, err = base64.StdEncoding.DecodeString(raw)
-		// Legacy credentials were often created with echo | base64.
-		// Remove one line ending, never spaces or embedded line breaks.
-		if bytes.HasSuffix(plain, []byte("\n")) {
-			plain = bytes.TrimSuffix(plain[:len(plain)-1], []byte("\r"))
-		}
+func decodeLocalCredential(scope, raw string) ([]byte, error) {
+	encoded, ok := strings.CutPrefix(raw, localPrefix)
+	if !ok {
+		return nil, errors.New("credential is not in the current local format; run ssh-ferry auth set NAME or ssh-ferry auth import NAME to replace it")
 	}
-	if err != nil || !bytes.Contains(plain, []byte(":")) || bytes.ContainsAny(plain, "\r\n") {
+	aead, err := localCipher(false)
+	if err != nil {
+		return nil, err
+	}
+	data, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return nil, errors.New("credential verification failed, check proxy and key")
+	}
+	plain, err := aead.Open(nil, nil, data, []byte(localPrefix+scope))
+	if err != nil {
+		return nil, errors.New("credential verification failed, check proxy and key")
+	}
+	return plain, nil
+}
+
+// Import only: legacy PROXY_AUTH used base64(username:password).
+func decodeLegacyCredential(raw []byte) ([]byte, error) {
+	plain, err := base64.StdEncoding.DecodeString(string(raw))
+	if err != nil {
+		return nil, errors.New("invalid legacy credential, expected base64(username:password)")
+	}
+	// Legacy credentials were often created with echo | base64.
+	// Remove one line ending, never spaces or embedded line breaks.
+	if bytes.HasSuffix(plain, []byte("\n")) {
+		plain = bytes.TrimSuffix(plain[:len(plain)-1], []byte("\r"))
+	}
+	if !bytes.Contains(plain, []byte(":")) || bytes.ContainsAny(plain, "\r\n") {
 		clear(plain)
-		return nil, errors.New("invalid PROXY_AUTH, expected an sf1 token or base64(username:password)")
+		return nil, errors.New("invalid credential, expected username:password")
 	}
 	return plain, nil
 }
@@ -191,19 +193,11 @@ func loadProfile(path string) (credential, error) {
 	return profile, nil
 }
 
-func (p endpoint) credentialBytes(useEnv, require bool) ([]byte, error) {
+// Resolve only the node's locally encrypted credential. Legacy profile files
+// written by older versions remain readable but are never created again.
+func (p endpoint) credentialBytes(require bool) ([]byte, error) {
 	scope := p.scope()
-	raw := ""
-	if useEnv {
-		raw = environmentAuth()
-	}
-	if raw == "" {
-		raw = p.ProxyAuth
-		if p.globalAuth && strings.HasPrefix(raw, globalPrefix) {
-			raw = localPrefix + strings.TrimPrefix(raw, globalPrefix)
-			scope = globalConfigScope
-		}
-	}
+	raw := p.ProxyAuth
 	if raw == "" {
 		path, err := profilePath(scope)
 		if err != nil {
@@ -212,7 +206,7 @@ func (p endpoint) credentialBytes(useEnv, require bool) ([]byte, error) {
 		entry, err := loadProfile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			if require && p.RequireAuth {
-				return nil, errors.New("run ssh-ferry auth set or set PROXY_AUTH for this proxy")
+				return nil, errors.New("run ssh-ferry auth set NAME or ssh-ferry auth import NAME for this proxy")
 			}
 			return nil, nil
 		}
@@ -224,11 +218,11 @@ func (p endpoint) credentialBytes(useEnv, require bool) ([]byte, error) {
 		}
 		raw = entry.Token
 	}
-	return decodeCredential(scope, raw)
+	return decodeLocalCredential(scope, raw)
 }
 
 func (p endpoint) authorization() (string, error) {
-	plain, err := p.credentialBytes(true, true)
+	plain, err := p.credentialBytes(true)
 	if err != nil {
 		return "", err
 	}
@@ -262,263 +256,225 @@ func readSecret(in io.Reader, stderr io.Writer, fromPipe bool, prompt string) ([
 	return password, err
 }
 
-func runAuth(args []string, in io.Reader, out, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry auth {token|unlock|lock|set|upgrade|import|list|remove} [--code-file FILE] [--config FILE] [--user USER] [--password-stdin] [PROXY]\n       ssh-ferry token USER [PROXY]"
+func readNode(f fileConfig, name string) (proxySpec, endpoint, error) {
+	spec, ok := f.Proxies[name]
+	if !ok {
+		return proxySpec{}, endpoint{}, fmt.Errorf("unknown proxy %q", name)
+	}
+	p, err := parseEndpoint(f.proxySpec(name), "")
+	if err != nil {
+		return proxySpec{}, endpoint{}, err
+	}
+	return spec, p, nil
+}
+
+func importCredential(p endpoint, raw string, codeFile string, in io.Reader, stderr io.Writer) ([]byte, error) {
+	if strings.HasPrefix(raw, tokenPrefix) {
+		data, err := parseToken(raw)
+		if err != nil {
+			return nil, err
+		}
+		code, err := unlockCode(codeFile, in, stderr, false)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(code)
+		key := tokenKey(code, data[:saltSize])
+		defer clear(key)
+		return decryptToken(p.scope(), data, key)
+	}
+	return decodeLegacyCredential([]byte(raw))
+}
+
+// The standard flag package stops at the first positional argument. Auth
+// commands read more naturally with flags both before and after NAME, so
+// collect flags first while preserving user order for diagnostics.
+func splitInterspersedFlags(args []string, valueFlags map[string]bool) (flags, positional []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			name, _, hasValue := strings.Cut(name, "=")
+			if valueFlags[name] && !hasValue && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return flags, positional
+}
+
+func runAuth(args []string, in io.Reader, stderr io.Writer) error {
+	const usage = "Usage: ssh-ferry auth set [--user USER] [--password-stdin] NAME\n       ssh-ferry auth import NAME FILE | --from-env | --token-stdin\n       ssh-ferry auth remove NAME"
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(stderr, usage)
 		return nil
 	}
 	action := args[0]
-	if action == "token" {
-		return issueToken(args[1:], in, out, stderr)
+	if action != "set" && action != "import" && action != "remove" {
+		return errors.New(usage)
 	}
 	fs := flag.NewFlagSet("auth "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
-	codeFile := fs.String("code-file", "", "read unlock passphrase from a private file")
+	cfg := fs.String("config", "", "config.json path")
 	user := fs.String("user", "", "proxy username")
-	pipe := fs.Bool("password-stdin", false, "read one password from stdin instead of a terminal")
-	configFile := fs.String("config", "", "path to config.json")
-	if err := fs.Parse(args[1:]); err != nil {
+	pipe := fs.Bool("password-stdin", false, "read the proxy password from stdin")
+	fromEnv := fs.Bool("from-env", false, "import the legacy PROXY_AUTH environment credential")
+	tokenStdin := fs.Bool("token-stdin", false, "read a token or legacy credential from stdin")
+	codeFile := fs.String("code-file", "", "read the token passphrase from a private file")
+	flagArgs, pos := splitInterspersedFlags(args[1:], map[string]bool{"config": true, "user": true, "code-file": true})
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	pos := fs.Args()
-	if len(pos) > 1 {
-		return errors.New(usage)
-	}
-	proxy := ""
-	if len(pos) == 1 {
-		proxy = pos[0]
-	}
-	if *codeFile != "" && action != "unlock" || (*pipe || *user != "") && action != "set" {
-		return errors.New(usage)
-	}
-	if action == "upgrade" {
-		path, f, err := managementConfig(*configFile)
-		if err != nil {
-			return err
-		}
-		return upgradeConfig(path, f, proxy, stderr)
-	}
-	if action == "list" {
-		if len(pos) != 0 {
+	switch action {
+	case "set":
+		if len(pos) != 1 || *fromEnv || *tokenStdin || *codeFile != "" {
 			return errors.New(usage)
 		}
-		dir, err := authDir()
-		if err != nil {
-			return err
+	case "remove":
+		if len(pos) != 1 || *user != "" || *pipe || *fromEnv || *tokenStdin || *codeFile != "" {
+			return errors.New(usage)
 		}
-		files, err := os.ReadDir(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	case "import":
+		if len(pos) < 1 || len(pos) > 2 || *user != "" || *pipe {
+			return errors.New(usage)
 		}
-		if err != nil {
-			return err
+		sources := 0
+		if *fromEnv {
+			sources++
 		}
-		for _, entry := range files {
-			if !strings.HasSuffix(entry.Name(), ".enc") {
-				continue
-			}
-			profile, err := loadProfile(filepath.Join(dir, entry.Name()))
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "%q\n", profile.Proxy)
+		if *tokenStdin {
+			sources++
 		}
-		return nil
+		if len(pos) == 2 {
+			sources++
+		}
+		if sources != 1 {
+			return errors.New(usage)
+		}
 	}
-	c, err := loadConfig(options{mode: "proxy", config: *configFile}, proxy)
+	name := pos[0]
+	path, f, err := managementConfig(*cfg)
 	if err != nil {
 		return err
 	}
-	if c.proxy.protocol == "ssh" {
-		return errors.New("SSH jump uses a private key or SSH agent")
-	}
-	scope := c.proxy.scope()
-	if action == "unlock" || action == "lock" {
-		raw := cmp.Or(environmentAuth(), c.proxy.ProxyAuth)
-		return manageToken(scope, raw, action, *codeFile, in, stderr)
-	}
-	path, err := profilePath(scope)
-	if err != nil {
-		return err
-	}
-	var plain []byte
-	switch {
-	case action == "remove":
-		return os.Remove(path)
-	case action == "import":
-		raw := environmentAuth()
-		if raw == "" {
-			return errors.New("set PROXY_AUTH to import")
-		}
-		plain, err = decodeCredential(scope, raw)
-		if err != nil {
-			return err
-		}
-	case action == "set":
-		plain, err = readAccount([]byte(*user), in, stderr, *pipe)
-		if err != nil {
-			return err
-		}
-	default:
-		return errors.New(usage)
-	}
-	defer clear(plain)
-	token, err := sealLocal(scope, plain)
-	if err != nil {
-		return err
-	}
-	data, err := json.Marshal(credential{Proxy: scope, Token: token})
-	if err != nil {
-		return err
-	}
-	if err = writePrivate(path, data, true); err != nil {
-		return err
-	}
-	fmt.Fprintf(stderr, "Stored encrypted credential for %q\n", scope)
-	if environmentAuth() != "" || c.proxy.ProxyAuth != "" {
-		fmt.Fprintln(stderr, "Environment and config.json override saved profiles. Remove those overrides to use this profile.")
-	}
-	return nil
-}
-
-// Preserve the legacy global fallback without making a node-bound ciphertext
-// usable at other endpoints. A real proxy scope always includes a port.
-const globalConfigScope = "global-proxy-auth"
-const globalPrefix = localPrefix + "global:"
-
-func legacyAuth(raw string) bool {
-	return raw != "" && !strings.HasPrefix(raw, tokenPrefix) && !strings.HasPrefix(raw, localPrefix)
-}
-
-func upgradeAuth(scope, raw string) (string, error) {
-	plain, err := decodeCredential(scope, raw)
-	if err != nil {
-		return "", err
-	}
-	defer clear(plain)
-	return sealLocal(scope, plain)
-}
-
-func (f *fileConfig) upgradeLegacy() error {
-	if legacyAuth(f.ProxyAuth) {
-		token, err := upgradeAuth(globalConfigScope, f.ProxyAuth)
-		if err != nil {
-			return err
-		}
-		f.ProxyAuth = globalPrefix + strings.TrimPrefix(token, localPrefix)
-	}
-	for name, spec := range f.Proxies {
-		if !legacyAuth(spec.ProxyAuth) {
-			continue
-		}
-		p, err := parseEndpoint(f.proxySpec(name), "")
-		if err != nil {
-			return err
-		}
-		spec.ProxyAuth, err = upgradeAuth(p.scope(), spec.ProxyAuth)
-		if err != nil {
-			return err
-		}
-		f.Proxies[name] = spec
-	}
-	return nil
-}
-
-// Upgrade an existing config in place, or bind the environment credential to
-// one endpoint. Do not select a different default or replace a different secret.
-func upgradeConfig(path string, f fileConfig, key string, out io.Writer) error {
-	needsSave := legacyAuth(f.ProxyAuth)
-	for _, node := range f.Proxies {
-		needsSave = needsSave || legacyAuth(node.ProxyAuth)
-	}
-	raw := environmentAuth()
-	if !legacyAuth(raw) {
-		if !needsSave {
-			fmt.Fprintln(out, "没有需要升级的 Base64 凭据。")
-			return nil
-		}
-		if err := saveUpgradedConfig(path, f); err != nil {
-			return err
-		}
-		fmt.Fprintln(out, "已升级配置中的旧凭据。")
-		return nil
-	}
-	var err error
-	if key != "" {
-		key, err = f.selectName(key, true)
-		if err != nil {
-			return err
-		}
-	} else {
-		key, _ = f.proxyChoice("")
-	}
-	spec := f.proxySpec(key)
-	p, err := parseEndpoint(spec, "")
+	spec, p, err := readNode(f, name)
 	if err != nil {
 		return err
 	}
 	if p.protocol == "ssh" {
-		return errors.New("SSH jumps do not use PROXY_AUTH")
+		return errors.New("SSH jumps use a private key or SSH agent")
 	}
-	plain, err := decodeCredential(p.scope(), raw)
+	var plain []byte
+	switch action {
+	case "set":
+		username := []byte(*user)
+		if len(username) == 0 && !*pipe {
+			fmt.Fprintf(stderr, "Proxy %s\n", p.scope())
+			username, err = readSecret(in, stderr, false, "Proxy username (hidden): ")
+			if err != nil {
+				return err
+			}
+		}
+		defer clear(username)
+		plain, err = readAccount(username, in, stderr, *pipe)
+	case "import":
+		var raw string
+		switch {
+		case *fromEnv:
+			raw = strings.TrimSpace(environmentAuth())
+			if raw == "" {
+				return errors.New("set PROXY_AUTH to import")
+			}
+		case *tokenStdin:
+			b, readErr := readSecret(in, stderr, true, "")
+			if readErr != nil {
+				return readErr
+			}
+			raw = string(b)
+			clear(b)
+		default:
+			file, expandErr := expand(pos[1])
+			if expandErr != nil {
+				return expandErr
+			}
+			data, readErr := os.ReadFile(file)
+			if readErr != nil {
+				return readErr
+			}
+			raw = strings.TrimSpace(string(data))
+		}
+		if raw == "" {
+			return errors.New("credential is empty")
+		}
+		plain, err = importCredential(p, raw, *codeFile, in, stderr)
+	case "remove":
+		spec.ProxyAuth = ""
+		f.Proxies[name] = spec
+		if profile, profileErr := profilePath(p.scope()); profileErr == nil {
+			if removeErr := os.Remove(profile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return removeErr
+			}
+		}
+		if err := saveConfig(path, f); err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "Cleared credential for %q\n", name)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	defer clear(plain)
-	if spec.ProxyAuth != "" {
-		saved, e := decodeCredential(p.scope(), spec.ProxyAuth)
-		defer clear(saved)
-		if e != nil || !bytes.Equal(saved, plain) {
-			return errors.New("different credential already saved, use setup --from-env to replace it explicitly")
-		}
-	} else {
-		spec.ProxyAuth = raw
-		f.Proxies[key] = spec
-		needsSave = true
-	}
-	if needsSave {
-		if err := saveUpgradedConfig(path, f); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintf(out, "已为 %q 加密保存环境凭据。可执行 unset PROXY_AUTH\n", key)
-	return nil
-}
-
-func saveUpgradedConfig(path string, f fileConfig) error {
-	if err := f.upgradeLegacy(); err != nil {
+	if err := validatePlainCredential(plain); err != nil {
+		clear(plain)
 		return err
 	}
-	return saveConfig(path, f)
+	defer clear(plain)
+	token, err := sealLocal(p.scope(), plain)
+	if err != nil {
+		return err
+	}
+	spec.ProxyAuth = token
+	f.Proxies[name] = spec
+	if err := saveConfig(path, f); err != nil {
+		return err
+	}
+	if action == "import" {
+		fmt.Fprintf(stderr, "Updated credential for %q\n", name)
+		if *fromEnv {
+			fmt.Fprintln(stderr, "Imported PROXY_AUTH; you can now unset PROXY_AUTH.")
+		}
+	} else {
+		fmt.Fprintf(stderr, "Updated credential for %q\n", name)
+	}
+	return nil
 }
 
 func (p endpoint) credentialStatus() (string, string) {
 	if p.protocol == "ssh" {
 		return "ssh", "jump"
 	}
-	raw, source := environmentAuth(), "environment"
-	if raw == "" {
-		raw, source = p.ProxyAuth, "config"
-	}
-	if raw != "" {
-		if legacyAuth(raw) {
-			return "legacy", source
+	if p.ProxyAuth != "" {
+		if strings.HasPrefix(p.ProxyAuth, localPrefix) {
+			return "saved", "config"
 		}
-		return "encrypted", source
+		return "legacy", "config"
 	}
-	path, err := profilePath(p.scope())
-	if err == nil {
-		if _, err = os.Stat(path); err == nil {
-			return "encrypted", "profile"
+	if path, err := profilePath(p.scope()); err == nil {
+		if entry, err := loadProfile(path); err == nil && entry.Proxy == p.scope() {
+			return "saved", "profile"
 		}
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "unknown", "profile"
 	}
 	return "none", "none"
 }

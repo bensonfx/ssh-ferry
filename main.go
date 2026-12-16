@@ -28,7 +28,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	// HOST PORT always stays a ProxyCommand invocation, even when the
 	// target is named "list", "add" or another management command.
 	if len(args) == 0 {
-		return configure([]string{"proxy", "list"}, in, out, stderr)
+		return listCommand(nil, out, stderr)
 	}
 	proxyCheck := false
 	port := false
@@ -54,20 +54,34 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 			proxyCheck = true
 			args = args[1:]
 		case "auth":
-			return runAuth(args[1:], in, out, stderr)
+			return runAuth(args[1:], in, stderr)
 		case "token":
-			return runAuth(args, in, out, stderr)
-		case "setup", "proxy":
-			return configure(args, in, out, stderr)
-		case "list", "status", "add", "rm", "rename", "export", "import":
-			return configure(append([]string{"proxy"}, args...), in, out, stderr)
+			return issueToken(args[1:], in, out, stderr)
+		case "setup":
+			return setupCommand(args[1:], in, stderr)
+		case "list":
+			return listCommand(args[1:], out, stderr)
+		case "status":
+			return statusCommand(args[1:], out, stderr)
+		case "add":
+			return addCommand(args[1:], stderr)
+		case "rm":
+			return removeProxy(args[1:], stderr)
+		case "rename":
+			return renameProxy(args[1:], stderr)
+		case "export":
+			return exportProxies(args[1:], in, stderr)
+		case "import":
+			return importProxies(args[1:], in, stderr)
+		case "config":
+			return configCommand(args[1:], out, stderr)
 		case "help":
 			return errors.New("usage: ssh-ferry help [topic]")
 		case "version":
 			args = []string{"--version"}
 		default:
 			if len(args) == 1 && (args[0] == "-" || !strings.HasPrefix(args[0], "-")) {
-				return configure([]string{"proxy", "switch", args[0]}, in, out, stderr)
+				return switchCommand(args, stderr)
 			}
 		}
 	}

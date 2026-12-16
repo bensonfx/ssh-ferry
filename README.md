@@ -37,7 +37,7 @@ ssh-ferry help
 
 ### 2. 选择代理并保存凭据
 
-**从旧版本升级**　程序不再内置任何代理节点或默认地址。若之前依赖内置别名，请先向管理员核对地址。用 `ssh-ferry add NAME URL` 为原别名补齐地址，再用 `ssh-ferry NAME` 选择默认节点。保存的凭据只适用于原来的代理身份。
+**从旧版本升级**　程序不再内置任何代理节点或默认地址。若之前依赖内置别名，请先向管理员核对地址。用 `ssh-ferry add NAME URL` 为原别名补齐地址，再用 `ssh-ferry NAME` 选择默认节点。保存的凭据只适用于原来的代理身份。旧 `PROXY_AUTH` 通过 `ssh-ferry auth import NAME --from-env` 转换后使用新凭据，连接时不再读取该环境变量。
 
 首次使用时，把示例中的 `proxy.example.com:443` 换成管理员提供的实际地址。`work` 是本地自定义别名。
 
@@ -46,7 +46,7 @@ ssh-ferry setup work https://proxy.example.com:443
 ssh-ferry status
 ```
 
-按提示选择管理员提供的节点，粘贴凭据并输入解锁口令。输入隐藏，保存后无需手改 JSON。自建代理可用 `ssh-ferry setup work ferry://proxy.example.com:443`。已有旧环境变量可用 `ssh-ferry setup --from-env work https://proxy.example.com:443`，把 `work` 换成对应节点，成功后执行 `unset PROXY_AUTH`。管理员参见[给其他人生成凭据](#给其他人生成凭据)。
+按提示输入代理用户名和密码，输入隐藏，保存后无需手改 JSON。`setup` 成功后把该节点选为默认。自建代理可用 `ssh-ferry setup work ferry://proxy.example.com:443`。已有节点更新密码请用 `ssh-ferry auth set work`。管理员分发 token 时，先添加节点，再用 `ssh-ferry auth import work work.token` 导入令牌并选择节点。若已有旧 `PROXY_AUTH`，先确保节点存在，再执行 `ssh-ferry auth import work --from-env`，成功后执行 `unset PROXY_AUTH`。管理员参见[给其他人生成凭据](#给其他人生成凭据)。
 
 ### 3. 验证连接并配置 SSH
 
@@ -88,10 +88,12 @@ Host office
 
 ```sh
 ssh-ferry help             # 快速开始和可复制的 SSH 配置
-ssh-ferry help setup       # 设置节点、导入旧凭据
-ssh-ferry help token       # 为其他人生成凭据，不保存账号密码
-ssh-ferry help auth        # 管理本机凭据和迁移旧格式
-ssh-ferry help proxy       # 管理节点、选择协议
+ssh-ferry help setup       # 交互设置节点和凭据
+ssh-ferry help token       # 为其他人或设备生成可分发凭据
+ssh-ferry help auth        # 导入、更新或删除节点凭据
+ssh-ferry help list        # 管理节点、切换默认和选择协议
+ssh-ferry help export      # 加密导出和合并导入节点
+ssh-ferry help config      # 设置 User-Agent
 ssh-ferry help check       # 连通性和故障排查
 ssh-ferry help cache       # 缓存策略、清理和密钥轮换
 ssh-ferry help options     # 连接选项和默认值
@@ -102,20 +104,24 @@ ssh-ferry help options     # 连接选项和默认值
 ```sh
 ssh-ferry                          # 列出节点和编号
 ssh-ferry work                     # 按别名切换默认节点
-ssh-ferry proxy switch work        # 完整写法
 ssh-ferry 2                        # 选择当前列表中的第 2 项
 ssh-ferry -                        # 切回上一个节点
 ssh-ferry status                   # 查看当前模式、有效代理和配置路径
+ssh-ferry add work https://proxy.example.com:443   # 只新增或更新节点
+ssh-ferry auth set work            # 隐藏输入并更新节点凭据
+ssh-ferry auth import work --from-env   # 导入旧 PROXY_AUTH，成功后执行 unset PROXY_AUTH
+ssh-ferry token --proxy work --output work.token    # 为其他人生成 token 文件
 ssh-ferry check 10.20.0.8          # 强制通过当前代理建立到目标 22 端口的隧道
 ssh-ferry rm backup                # 删除节点；必要时清空默认选择
 ssh-ferry rename backup bak        # 修改节点名称，保留凭据和选择
 ssh-ferry export proxies.json      # 导出节点和已保存凭据（默认加密）
-ssh-ferry import proxies.json      # 导入节点和凭据，不改变当前默认
+ssh-ferry import proxies.json      # 合并导入节点和凭据，不改变当前默认
+ssh-ferry config user-agent        # 查看 HTTP CONNECT 的 User-Agent
 ```
 
-不带参数等同于 `ssh-ferry list`。首次使用列表为空。没有配置代理时，自动模式仍可直连允许的内网目标。需要中转时会提示先配置代理，不会向任何预设地址发送请求。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list --json` 和 `status --json` 适合脚本读取，不会输出代理凭据或发起网络连接。
+不带参数等同于 `ssh-ferry list`。首次使用列表为空。没有配置代理时，自动模式仍可直连允许的内网目标。需要中转时会提示先配置代理，不会向任何预设地址发送请求。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list` 只显示每个节点是否已保存凭据；`list --json` 和 `status --json` 适合脚本读取，不会输出密码、密文或发起网络连接。
 
-`status` 中的 Default 显示保存的选择，Effective 显示未指定第三个参数时的实际代理和来源。Credential 仅显示凭据类型和来源，不验证密码。配置中的默认节点不存在时，连接会报错，可用 `ssh-ferry list` 重新选择。切换会影响后续未指定第三个参数的连接。已建立的 SSH 会话保持原路径。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
+`add` 只保存节点，不改变凭据和默认选择；`setup` 成功后选中该节点；`auth` 命令只更新凭据、不切换默认。`status` 中的 Default 显示保存的选择，Effective 显示未指定第三个参数时的实际代理和来源。Credential 仅显示凭据状态，不验证密码。配置中的默认节点不存在时，连接会报错，可用 `ssh-ferry list` 重新选择。切换会影响后续未指定第三个参数的连接。已建立的 SSH 会话保持原路径。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
 
 ## 选择连接方式
 
@@ -165,10 +171,10 @@ ssh-ferry --check --mode direct 10.20.0.8 22
 HTTP/1.1、HTTP/2 和 HTTP/3 默认发送 `ssh-ferry/<版本> (<系统>; <架构>)`。版本和平台取自当前二进制。直连和 SSH 跳板不发送这个请求头。
 
 ```sh
-ssh-ferry proxy user-agent                         # 查看当前值
-ssh-ferry proxy user-agent 'Example/1.0 (Desktop)' # 保存到 config.json
+ssh-ferry config user-agent                         # 查看当前值
+ssh-ferry config user-agent 'Example/1.0 (Desktop)' # 保存到 config.json
 ssh-ferry check --user-agent 'Example/2.0' host.example.com 22  # 仅本次覆盖
-ssh-ferry proxy user-agent --reset                 # 删除 user_agent，恢复动态默认值
+ssh-ferry config user-agent --reset                 # 删除 user_agent，恢复动态默认值
 ```
 
 `--user-agent` 放在目标地址前，优先于配置文件顶层的 `user_agent`。填写完整的请求头值，不含 `User-Agent:` 前缀。配置项为空或缺省时使用动态默认值。管理命令支持 `--config PATH` 指定配置文件。
@@ -199,58 +205,59 @@ HTTPS、HTTP/2、HTTP/3 继续使用 TLS 保护下的 Basic 代理认证。SOCKS
 
 以 `work` 为例。将示例代理地址换成实际地址。请为每位使用者准备独立的代理账号，便于日后单独停用。下列命令只在本地处理已有账号，不会在代理端创建账号。
 
-1. 管理员运行 `ssh-ferry token --proxy https://proxy.example.com:443`。按提示输入代理用户名、密码，再输入并确认一条独立的解锁口令。输入均不回显。若已有旧的 `PROXY_AUTH`，也可以使用 `ssh-ferry token --from-env https://proxy.example.com:443`。
-2. 将输出的 `sf1:…` 密文和代理地址交给使用者。通过另一条可信渠道告知解锁口令。请使用密码管理器生成独立的随机口令，至少 12 个字符。
-3. 使用者执行 `ssh-ferry setup work https://proxy.example.com:443`，粘贴密文，再输入解锁口令。两次输入都隐藏。验证成功后自动保存默认节点、密文和本机解锁记录。无需导出环境变量或手工修改 JSON。
+1. 管理员先为节点保存凭据（例如 `ssh-ferry auth set --user alice work`），再运行 `ssh-ferry token --proxy work`；需要文件时加上 `--output work.token`。`token` 优先复用节点已保存的凭据，没有保存凭据时会隐藏输入代理用户名和密码。随后输入并确认一条独立口令，至少 8 个字符。输入均不回显。
+2. 将节点名、代理地址、token 文件和口令通过分开的可信渠道交给使用者。`work.token` 权限为 `0600`，内容只有一行 `sf1:…` 密文；口令不要和文件放在同一消息或目录。已有文件默认拒绝覆盖，使用 `--force` 才覆盖。自动化可用 `--code-file FILE`，口令文件同样应为 `0600`。
+3. 使用者已有节点时执行 `ssh-ferry auth import work work.token`，按提示输入一次口令；成功后凭据会转存为本机加密凭据，不保留解锁记录。没有节点时先执行 `ssh-ferry add work https://proxy.example.com:443`，再导入 token，最后用 `ssh-ferry work` 选为默认。
 4. 使用者在 OpenSSH 中配置 `ProxyCommand ssh-ferry %h %p`。如果已有第三个代理参数，它会覆盖本地默认节点。
 
-生成命令只在本地计算并将一行密文写入标准输出，不连接代理、不保存用户名、密码或解锁密钥，也不改变管理员的默认节点。直接运行 `ssh-ferry token` 会使用当前生效的代理。兼容 `ssh-ferry token alice work`，这种写法会在命令历史中留下用户名。为自己保存账号请用 `auth set`。接收方用 `setup` 配置后，由接收方机器保存密文和解锁记录。
+生成命令只在本地计算，不连接代理、不保存用户名、密码或口令，也不改变管理员的默认节点。默认输出到标准输出；`--output FILE` 写出同内容的一行密文。旧环境中的凭据请先用 `ssh-ferry auth import work --from-env` 转换，再生成 token。别忘了每位接收者分别分配代理账号。
 
-使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。比如管理员运行 `ssh-ferry token alice proxy.example.com:443`，接收方运行 `ssh-ferry setup office ferry://proxy.example.com:443`。协议可以在同一节点的 HTTPS、HTTP/2 和 HTTP/3 之间切换；SOCKS5 使用独立的凭据身份，不在 HTTP 与 SOCKS5 之间自动沿用，`socks5` 与 `socks5h` 之间可共享。
+使用自建代理时，双方应输入相同的代理地址、端口和 TLS 验证名称。协议可以在同一节点的 HTTPS、HTTP/2 和 HTTP/3 之间切换；SOCKS5 使用独立的凭据身份，不在 HTTP 与 SOCKS5 之间自动沿用，`socks5` 与 `socks5h` 之间可共享。
 
-`sf1:` 使用 Argon2id（64 MiB、3 轮、并行度 4、随机 16 字节盐）从解锁口令派生密钥，使用 AES-256-GCM 和随机 nonce 加密用户名及密码，并绑定代理地址、端口和 TLS 验证名称。新安装只需要解锁一次，不交换公私钥。更换凭据后重新执行 `setup` 即可。
+`sf1:` 使用 Argon2id（64 MiB、3 轮、并行度 4、随机 16 字节盐）从口令派生密钥，使用 AES-256-GCM 和随机 nonce 加密用户名及密码，并绑定代理地址、端口和 TLS 验证名称。导入时只需要输入一次口令，不交换公私钥。更换凭据后重新执行 `auth set`、`auth import` 或 `setup` 即可；旧 token 文件需要重新生成并导入。
 
-**保护范围**　仅泄露密文时仍需解锁口令。能读取密文和本机解锁记录的人可以还原 Basic 凭据，已授权的使用者也有能力提取原密码。密文没有服务端到期或撤销能力。如需撤销，须在代理端停用账号或修改密码。不要给其他人分发自己的管理员凭据。
+**保护范围**　仅泄露密文时仍需口令；同时泄露 token 文件和口令的人可以还原原始代理密码，已授权的使用者也有能力提取原密码。token 没有服务端到期或撤销能力。如需撤销，须在代理端停用账号或修改密码。不要给其他人分发自己的管理员凭据。
 
 ### 管理代理
 
 ```sh
-ssh-ferry setup
 ssh-ferry setup office ferry://proxy.example.com:443
+ssh-ferry setup office
 ssh-ferry add backup https://backup.example.com:443
 ssh-ferry list
 ssh-ferry backup
+ssh-ferry auth set --user alice backup
 ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
 ```
 
-- `setup` 会列出可用节点，直接回车选择保存的默认项（未配置时请输入代理地址）。临时的 `SSH_PROXY_SERVER` 不会替换这个保存目标。也可以输入编号、别名、`HOST:PORT` 或 URL。已有凭据时回车可保留。粘贴旧 Base64 凭据会先在本机加密再保存。
-- `add NAME URL` 新增或更新节点，保留当前默认选择。新别名只允许字母、数字、点、下划线和短横线，不能用纯数字、命令名或以短横线开头。`setup NAME URL` 同时设置凭据并选为默认。旧写法 `proxy set`、`proxy use`、`proxy list`、`setup --name` 和 `auth token --user` 仍然可用。
-- `rm NAME` 按完整名称删除节点及节点内嵌凭据。若它正是默认或上一次选择，会清空对应引用，不会自动选择其他节点；独立保存的 `auth` 凭据文件不自动删除。
+- `setup NAME [URL]` 交互创建或更新节点，隐藏输入代理用户名和密码，用本机密钥加密保存，然后选为默认节点。已有节点可以省略 URL，只更新凭据并选中。SSH 跳板使用私钥或 SSH agent。token 接收者请先 `add` 再 `auth import`；自动化请使用 `add` + `auth set/import` + `ssh-ferry NAME`。
+- `add NAME URL` 只新增或更新节点，不修改凭据和默认选择。新别名只允许字母、数字、点、下划线和短横线，不能用纯数字、命令名或以短横线开头。相同代理身份更新时保留已有凭据；地址、协议族或 TLS 身份变化会清除旧凭据。`setup` 选为默认，`auth set/import` 只改凭据。旧的 `proxy set`、`proxy use`、`proxy list`、`setup --name`、`setup --token-stdin`、`auth token` 等入口已移除。
+- `rm NAME` 按完整名称删除节点及其配置中的凭据。若它正是默认或上一次选择，会清空对应引用，不会自动选择其他节点。旧版独立凭据文件不再新建，删除节点时不会自动删除这些只读兼容文件。
 - `rename OLD NEW` 修改节点名称，保留节点配置、凭据和默认/上一次选择引用。新名称不能已存在、为纯数字或命令名。
-- `export FILE` 导出节点定义和已保存凭据。默认用隐藏输入的密码加密（至少 12 个字符），可用 `--password-stdin` 供自动化使用；`--plain` 才会写出明文并给出警告。已有文件默认不覆盖，使用 `--force` 才覆盖。导出不会写入默认选择、模式、缓存、本机主密钥、解锁记录或环境变量中的 `PROXY_AUTH`，SSH 跳板只导出路径而不导出私钥。导出文件不会覆盖 `config.json`。
-- `import FILE` 先完整解密并校验所有节点和凭据，再原子写入配置，并用本机密钥重新加密凭据；不会保存明文，也不会改变当前默认选择。默认遇到同名节点会整份拒绝，使用 `--replace` 才覆盖同名节点。已锁定的 `sf1` 凭据需要先执行 `auth unlock` 才能导出。
-- TLS 使用系统信任库。显式设置 `SSL_CERT_FILE` 时会使用该 PEM 文件中的 CA。通过 IP 访问使用域名证书的代理时，双方可先执行 `ssh-ferry proxy set --server-name proxy.example.com office https://192.0.2.10:443`，再用 `office` 生成或导入凭据。证书必须匹配，程序没有关闭校验的选项。
+- `export FILE` 导出节点定义和已保存凭据。默认用隐藏输入的口令加密（至少 8 个字符），可用 `--password-stdin` 供自动化使用；`--plain` 才会写出明文并给出警告。已有文件默认不覆盖，使用 `--force` 才覆盖。导出不会写入默认选择、模式、缓存或本机主密钥；SSH 跳板只导出路径，不导出私钥。导出文件不会覆盖 `config.json`。
+- `import FILE` 先完整解密并校验，再按代理端点身份合并更新节点，并用本机密钥重新加密凭据。已有同端点时更新节点定义和凭据并保留已有名称；新节点使用导出中的名称；名称已被其他端点占用时跳过并报告。导入无凭据时保留已有凭据；新节点没有凭据则保存为无凭据状态。同一文件内的重复端点会合并；冲突或非法条目跳过并报告，其余条目一次原子写入。不会保存明文，也不会改变默认或上一次选择；不再需要 `--replace`。明文导入文件成功后请立即删除。
+- TLS 使用系统信任库。显式设置 `SSL_CERT_FILE` 时会使用该 PEM 文件中的 CA。通过 IP 访问使用域名证书的代理时，双方可先执行 `ssh-ferry add --server-name proxy.example.com office https://192.0.2.10:443` 或 `ssh-ferry setup --server-name proxy.example.com office https://192.0.2.10:443`，再用 `office` 生成或导入凭据。证书必须匹配，程序没有关闭校验的选项。
 - SSH 跳板使用 `SSH_AUTH_SOCK`，或通过 `--identity-file` 指定未加密私钥。加密私钥请先加入 SSH Agent。跳板主机密钥默认从 `~/.ssh/known_hosts` 验证，可通过 `--known-hosts` 覆盖。目标主机继续由 OpenSSH 验证。
 
 ### 其他认证方式
 
 | 用途 | 命令 |
 | --- | --- |
-| 只给自己保存账号密码 | `ssh-ferry auth set --user alice work` |
-| 迁移当前环境中的旧值 | `ssh-ferry auth import work`，成功后 `unset PROXY_AUTH` |
-| 查看或删除本机独立保存的账号 | `ssh-ferry auth list`，`ssh-ferry auth remove work` |
-| 清除当前密文的本机解锁记录 | `ssh-ferry auth lock work` |
-| 重新解锁或首次使用环境中的 `sf1:` 密文 | `ssh-ferry auth unlock work` |
+| 给节点保存或更新用户名密码 | `ssh-ferry auth set [--user USER] [--password-stdin] work` |
+| 从旧 `PROXY_AUTH` 转换 | `ssh-ferry auth import work --from-env`，成功后 `unset PROXY_AUTH` |
+| 从 token 文件导入 | `ssh-ferry auth import work work.token` |
+| 从标准输入导入 token | `ssh-ferry auth import work --token-stdin` |
+| 从旧 Base64 文件导入 | `ssh-ferry auth import work legacy.txt`（文件内容为 Base64） |
+| 删除节点保存的凭据 | `ssh-ferry auth remove work` |
+| 给其他人分发单个节点凭据 | `ssh-ferry token --proxy work --output work.token` |
 
-**升级旧凭据并保留当前默认节点**　先用 `ssh-ferry status` 检查来源，再运行 `ssh-ferry auth upgrade`。没有环境凭据时只升级配置里的旧 Base64。存在旧环境凭据时会同时绑定到当前生效的代理，可用 `ssh-ferry auth upgrade work` 明确指定目标。不同的已有节点凭据不会被覆盖。成功后再执行 `unset PROXY_AUTH`，并移除 shell 启动文件里对应的旧设置。若之前多个节点共用环境凭据，需要分别为可信节点导入。此操作不会修改父 shell 或改变默认节点。
+**凭据模型**　每个节点最多保存一份本机加密凭据，写入 `config.json` 的节点字段，由本机主密钥加密。普通连接只读取节点保存的凭据；不再读取运行时 `PROXY_AUTH`，不再使用全局配置凭据。`auth set`、`auth import` 和 `setup` 只更新指定节点；需要新建节点时先 `add`，或直接用 `setup`。
 
-使用 `ssh-ferry setup --from-env work` 可将当前环境中的旧 Base64 直接转成本机密文并保存到指定节点，同时选为默认节点，成功后在当前 shell 执行 `unset PROXY_AUTH`。普通连接不会修改配置或环境变量。切换或添加节点不会迁移无关凭据。`setup` 仅加密当前节点的旧值。要批量升级请使用 `auth upgrade`，失败时保留原配置。全局值保持原来的全局作用范围，推荐按节点保存。本机密文依赖本机主密钥，分发给他人请使用 `token`。
+**旧入口与迁移**　`PROXY_AUTH` 只通过 `ssh-ferry auth import NAME --from-env` 导入，兼容旧的 Base64 和 `sf1:` 密文；导入成功后连接不再读取该环境变量。旧的 `auth upgrade`、`auth unlock`、`auth lock`、`auth list` 和 `setup --from-env/--token-stdin` 已移除。已有本机加密凭据（`sfl1:`）和旧独立凭据文件继续只读兼容，不再生成新的独立凭据文件。节点配置中直接保存的旧 Base64 或 `sf1:` 不再用于连接，需先用 `auth import NAME --from-env` 或对应的 token 文件转换；`list`/`status` 会显示凭据状态。
 
-认证优先级从高到低为 `PROXY_AUTH`、节点 `proxy_auth`、全局 `proxy_auth`、独立保存的本地凭据。旧的 `base64(username:password)` 仍然可用。Base64 本身可直接解码，且全局旧值会发往所选代理。使用 `setup` 时建议清除旧环境变量，按节点保存。环境变量中的 `sf1:` 可以通过 `auth unlock` 首次解锁，后续命令不再询问。
+**存储**　节点和执行配置在 `~/.config/ssh-ferry/config.json`，本机主密钥在 `~/.local/share/ssh-ferry/master.key`，两者的私有文件权限为 `0600`。token 导入后只保存本机加密凭据，不再保留解锁记录。`XDG_CONFIG_HOME`、`XDG_DATA_HOME` 可更改对应根目录；`SSH_FERRY_KEY_FILE` 可指定主密钥文件。避免将主密钥和配置文件一起同步。已有旧版配置目录时会兼容读取其中的 `ssh-proxy-wrapper/config.json`。
 
-`setup` 将密文保存在 `~/.config/ssh-ferry/config.json`。`auth set/import` 单独写入同一配置目录中的 `credentials/*.enc`。本地密钥与解锁记录位于 `~/.local/share/ssh-ferry/`，密钥文件和新配置均为 `0600`。`XDG_CONFIG_HOME` 和 `XDG_DATA_HOME` 可更改对应根目录。`SSH_FERRY_KEY_FILE` 可指定本机密钥文件，解锁记录随其目录存放。避免将密钥和密文一起同步。已有旧版配置目录时会兼容读取其中的 `ssh-proxy-wrapper/config.json`。
-
-自动化可以使用 `auth token --password-stdin --code-file FILE --user alice work` 和 `setup --token-stdin --code-file FILE work`。口令文件应为 `0600` 的单行文件，口令与密文分开交付。普通登录不会从 SSH 数据流读取任何口令。
+**自动化**　生成 token 可用 `ssh-ferry token --proxy work --output work.token --code-file FILE`；已有节点凭据会被复用，否则配合 `--user` 和 `--password-stdin`。接收方使用 `ssh-ferry add` + `ssh-ferry auth import NAME FILE --code-file FILE`（或 `auth import --token-stdin`），再用 `ssh-ferry NAME` 选择节点。口令文件应为 `0600` 的单行文件，口令与密文分开交付。普通 ProxyCommand 连接不会从 SSH 数据流读取任何输入。
 
 ## 自动选路缓存
 

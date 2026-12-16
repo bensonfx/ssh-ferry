@@ -30,8 +30,9 @@ type options struct {
 }
 
 type fileConfig struct {
-	UserAgent      string               `json:"user_agent,omitempty"`
-	Cache          cacheConfig          `json:"cache,omitzero"`
+	UserAgent string      `json:"user_agent,omitempty"`
+	Cache     cacheConfig `json:"cache,omitzero"`
+	// Legacy top-level credential, kept only so older config files still parse.
 	ProxyAuth      string               `json:"proxy_auth,omitempty"`
 	Mode           string               `json:"mode,omitempty"`
 	PreviousProxy  string               `json:"previous_proxy,omitempty"`
@@ -57,7 +58,6 @@ type proxySpec struct {
 type endpoint struct {
 	proxySpec
 	protocol, addr, user, userAgent string
-	globalAuth                      bool
 }
 
 type config struct {

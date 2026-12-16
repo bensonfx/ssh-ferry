@@ -96,7 +96,9 @@ jobs:
           cat > "$RUNNER_TEMP/guide.md" <<'EOF'
           ## 快速开始
 
-          HTTP/2、HTTP/3 推荐使用 `http2://`、`http3://`，旧写法 `h2://`、`h3://` 继续兼容。新增 SOCKS5/SOCKS5H 代理支持，以及 `rm`、`rename`、`export`、`import` 管理命令。可用 `ssh-ferry proxy user-agent` 查看 HTTP CONNECT 的 User-Agent。
+          本版本统一了节点凭据模型：每个节点保存一份本机加密凭据。`setup NAME [URL]` 交互设置并选中默认节点，`add NAME URL` 只维护节点，`auth set/import/remove` 更新单个节点凭据，`token --proxy NAME [--output FILE]` 生成可分发 token（口令至少 8 个字符），`export/import` 默认合并更新并按代理端点去重。User-Agent 改由 `ssh-ferry config user-agent` 管理。
+
+          旧的 `proxy` 命令命名空间和 `setup --from-env`、`auth upgrade` 等重复入口已移除；旧 `PROXY_AUTH` 只通过 `ssh-ferry auth import NAME --from-env` 转换导入，导入后可执行 `unset PROXY_AUTH`。
 
           请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
 
@@ -115,7 +117,7 @@ jobs:
 
           程序不内置代理地址，请将示例地址替换成实际地址。旧版用户请先在本机添加此前依赖的节点。
 
-          在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help check` 查看测试方法，`ssh-ferry help cache` 查看加密缓存设置。已有旧凭据可用 `ssh-ferry setup --from-env` 导入当前默认节点。
+          在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help setup` 查看凭据设置，`ssh-ferry help token` 查看分发流程，`ssh-ferry help check` 查看测试方法，`ssh-ferry help cache` 查看加密缓存设置。
           EOF
           assets=(dist/ssh-ferry-* dist/README.md dist/config.example.json dist/SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

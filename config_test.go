@@ -127,7 +127,7 @@ func TestConfiguredAuthRequiredOnlyForProxy(t *testing.T) {
 		if err != nil || !c.proxy.RequireAuth {
 			t.Fatal(name, err)
 		}
-		if err := run([]string{"--check", "--mode", "proxy", "example.invalid", "22", name}, nil, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "PROXY_AUTH") {
+		if err := run([]string{"--check", "--mode", "proxy", "example.invalid", "22", name}, nil, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "auth set") {
 			t.Fatal(err)
 		}
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"io"
 	"log"
 	"net"
@@ -232,14 +231,14 @@ func TestSOCKS5CredentialsAreSeparateFromHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body, err := web.proxy.credentialBytes(true, true); err != nil || string(body) != testAuth {
+	if body, err := web.proxy.credentialBytes(true); err != nil || string(body) != testAuth {
 		t.Fatal("HTTP credential missing", err)
 	}
 	sock, err := loadConfig(options{mode: "proxy"}, "sock")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body, err := sock.proxy.credentialBytes(true, true); err != nil || body != nil {
+	if body, err := sock.proxy.credentialBytes(true); err != nil || body != nil {
 		t.Fatal("HTTP credential reused for SOCKS", err)
 	}
 	if sock.preconnect {
@@ -308,8 +307,7 @@ func TestSOCKS5LocalAndRemoteDNS(t *testing.T) {
 func TestSOCKS5Authentication(t *testing.T) {
 	isolated(t)
 	server := startSocksServer(t, socksTestServerConfig{authUser: "dummy", authPass: "unit test"})
-	token := base64.StdEncoding.EncodeToString([]byte(testAuth))
-	t.Setenv("PROXY_AUTH", token)
+	saveTestCredential(t, "socks5h", server.addr, testAuth)
 	var stderr bytes.Buffer
 	if err := run([]string{"check", "private.invalid", "22", "socks5h://" + server.addr}, nil, io.Discard, &stderr); err != nil {
 		t.Fatal(err)
@@ -317,11 +315,11 @@ func TestSOCKS5Authentication(t *testing.T) {
 	if request := <-server.requests; !request.auth {
 		t.Fatal("authentication was not used")
 	}
-	if strings.Contains(stderr.String(), testAuth) || strings.Contains(stderr.String(), token) {
+	if strings.Contains(stderr.String(), testAuth) {
 		t.Fatal("leaked proxy auth")
 	}
 
-	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte("dummy:wrong")))
+	saveTestCredential(t, "socks5h", server.addr, "dummy:wrong")
 	err := run([]string{"check", "private.invalid", "22", "socks5h://" + server.addr}, nil, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "authentication failed") || strings.Contains(err.Error(), "wrong") {
 		t.Fatal(err)
@@ -332,7 +330,7 @@ func TestSOCKS5Authentication(t *testing.T) {
 	default:
 	}
 
-	t.Setenv("PROXY_AUTH", "")
+	clearTestCredential(t, "socks5h", server.addr)
 	err = run([]string{"check", "private.invalid", "22", "socks5h://" + server.addr}, nil, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "requires a username and password") {
 		t.Fatal(err)
@@ -341,13 +339,12 @@ func TestSOCKS5Authentication(t *testing.T) {
 
 func TestSOCKS5Errors(t *testing.T) {
 	isolated(t)
-	t.Setenv("PROXY_AUTH", base64.StdEncoding.EncodeToString([]byte(testAuth)))
 	rejected := startSocksServer(t, socksTestServerConfig{method: 0xff})
+	saveTestCredential(t, "socks5h", rejected.addr, testAuth)
 	err := run([]string{"check", "private.invalid", "22", "socks5h://" + rejected.addr}, nil, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "rejected all offered") {
 		t.Fatal(err)
 	}
-	t.Setenv("PROXY_AUTH", "")
 	refused := startSocksServer(t, socksTestServerConfig{replyCode: 5})
 	err = run([]string{"check", "private.invalid", "22", "socks5h://" + refused.addr}, nil, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "connection refused") {

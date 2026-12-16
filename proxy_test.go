@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,7 +36,6 @@ func startProxy(t testing.TB, target string, h3 bool, status int) *localProxy {
 	t.Helper()
 	p := new(localProxy)
 	token := base64.StdEncoding.EncodeToString([]byte(testAuth))
-	t.Setenv("PROXY_AUTH", token)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.requests.Add(1)
 		p.lastVersion.Store(int32(r.ProtoMajor))
@@ -76,6 +77,7 @@ func startProxy(t testing.TB, target string, h3 bool, status int) *localProxy {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	p.addr = srv.Listener.Addr().String()
+	saveTestCredential(t, "https", p.addr, testAuth)
 	cert := srv.TLS.Certificates[0]
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 	t.Setenv("SSL_CERT_FILE", writeFile(t, "ca.pem", ca))
@@ -91,6 +93,40 @@ func startProxy(t testing.TB, target string, h3 bool, status int) *localProxy {
 	}
 	// When h3 is off the open socket silently drops QUIC packets.
 	return p
+}
+
+// Legacy profile files remain readable. Tests that use explicit proxy URLs
+// seed this store; node-scoped credentials are covered by auth tests.
+func saveTestCredential(t testing.TB, protocol, addr, plain string) {
+	t.Helper()
+	p := endpoint{protocol: protocol, addr: addr}
+	scope := p.scope()
+	token, err := sealLocal(scope, []byte(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(credential{Proxy: scope, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := profilePath(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(path, data, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clearTestCredential(t testing.TB, protocol, addr string) {
+	t.Helper()
+	path, err := profilePath((endpoint{protocol: protocol, addr: addr}).scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 }
 
 func TestCONNECT(t *testing.T) {
@@ -176,8 +212,8 @@ func TestStatusAndAuth(t *testing.T) {
 			t.Fatal(proto, err)
 		}
 	}
-	t.Setenv("PROXY_AUTH", "broken-credential")
-	if _, err := (endpoint{}).proxyRequest("localhost:22"); err == nil || strings.Contains(err.Error(), "broken-credential") {
+	bad := endpoint{proxySpec: proxySpec{ProxyAuth: "broken-credential", RequireAuth: true}}
+	if _, err := bad.proxyRequest("localhost:22"); err == nil || strings.Contains(err.Error(), "broken-credential") {
 		t.Fatal("invalid auth not handled safely")
 	}
 }

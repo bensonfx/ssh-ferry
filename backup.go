@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 const (
@@ -58,6 +59,15 @@ func (p endpoint) exportURL() string {
 	return scheme + "://" + p.addr
 }
 
+// Stable proxy identity used to merge imports. Transport variants of the same
+// HTTP/SOCKS proxy share an identity; the node name is a local alias.
+func (p endpoint) identity() string {
+	if protocolFamily(p.protocol) == "ssh" {
+		return "ssh@" + p.user + "@" + strings.ToLower(p.addr)
+	}
+	return p.scope()
+}
+
 func decodeStrict(data []byte, v any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -90,14 +100,14 @@ func samePath(a, b string) bool {
 }
 
 func validateBackupPassword(password []byte) error {
-	if len([]rune(string(password))) < 12 || bytes.ContainsAny(password, "\r\n") {
-		return errors.New("use an export password of at least 12 characters")
+	if len([]rune(string(password))) < minPassphrase || bytes.ContainsAny(password, "\r\n") {
+		return errors.New("use an export password of at least 8 characters")
 	}
 	return nil
 }
 
 func readBackupPassword(in io.Reader, stderr io.Writer, pipe, confirm bool) ([]byte, error) {
-	prompt := "Export password (at least 12 characters): "
+	prompt := "Export password (at least 8 characters): "
 	if !confirm {
 		prompt = "Export password: "
 	}
@@ -145,13 +155,7 @@ func (f fileConfig) savedCredential(name string) ([]byte, error) {
 	if p.protocol == "ssh" {
 		return nil, nil
 	}
-	p.ProxyAuth = spec.ProxyAuth
-	p.globalAuth = false
-	if p.ProxyAuth == "" && f.ProxyAuth != "" {
-		p.ProxyAuth = f.ProxyAuth
-		p.globalAuth = true
-	}
-	return p.credentialBytes(false, false)
+	return p.credentialBytes(false)
 }
 
 func sealBackup(payload backupPayload, password []byte) ([]byte, error) {
@@ -188,7 +192,7 @@ func sealBackup(payload backupPayload, password []byte) ([]byte, error) {
 
 func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 	const usage = "usage: ssh-ferry export [--config PATH] [--plain] [--password-stdin] [--force] FILE"
-	fs := flag.NewFlagSet("proxy export", flag.ContinueOnError)
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
@@ -252,9 +256,8 @@ func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 	var data []byte
 	warning := ""
 	if *plain {
-		data, err = json.MarshalIndent(backupFile{
-			Format: backupFormat, Version: backupVersion, Encrypted: false, Proxies: payload.Proxies,
-		}, "", "  ")
+		envelope := backupFile{Format: backupFormat, Version: backupVersion, Encrypted: false, Proxies: payload.Proxies}
+		data, err = json.MarshalIndent(envelope, "", "  ")
 		if err == nil {
 			data = append(data, '\n')
 		}
@@ -287,20 +290,25 @@ func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 	return nil
 }
 
-type pendingImport struct {
-	name     string
-	spec     proxySpec
-	endpoint endpoint
-	cred     []byte
+func importedNodeSpec(node backupNode) (proxySpec, endpoint, error) {
+	spec := proxySpec{
+		URL: node.URL, ServerName: node.ServerName, RequireAuth: node.RequireAuth,
+		IdentityFile: node.IdentityFile, KnownHosts: node.KnownHosts,
+	}
+	p, err := parseEndpoint(spec, "")
+	if err != nil {
+		return proxySpec{}, endpoint{}, err
+	}
+	spec.URL = canonicalProxyURL(spec.URL)
+	return spec, p, nil
 }
 
 func importProxies(args []string, in io.Reader, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry import [--config PATH] [--replace] [--password-stdin] FILE"
-	fs := flag.NewFlagSet("proxy import", flag.ContinueOnError)
+	const usage = "usage: ssh-ferry import [--config PATH] [--password-stdin] FILE"
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
-	replace := fs.Bool("replace", false, "overwrite proxies with the same name")
 	pipe := fs.Bool("password-stdin", false, "read the export password from stdin")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -379,75 +387,106 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var pending []pendingImport
-	defer func() {
-		for i := range pending {
-			clear(pending[i].cred)
+	identityNames := make(map[string][]string)
+	for _, name := range slices.Sorted(maps.Keys(f.Proxies)) {
+		p, err := parseEndpoint(f.proxySpec(name), "")
+		if err != nil {
+			return fmt.Errorf("existing proxy %q: %w", name, err)
 		}
-	}()
-	seen := make(map[string]bool, len(payload.Proxies))
+		id := p.identity()
+		identityNames[id] = append(identityNames[id], name)
+	}
+	added, updated, skipped, aliasesIgnored := 0, 0, 0, 0
+	var skippedReasons []string
 	for _, node := range payload.Proxies {
 		if err := validateAliasSyntax(node.Name); err != nil {
-			return fmt.Errorf("invalid proxy name %q in export file: %w", node.Name, err)
-		}
-		if seen[node.Name] {
-			return fmt.Errorf("duplicate proxy %q in export file", node.Name)
-		}
-		seen[node.Name] = true
-		spec := proxySpec{
-			URL: node.URL, ServerName: node.ServerName, RequireAuth: node.RequireAuth,
-			IdentityFile: node.IdentityFile, KnownHosts: node.KnownHosts,
-		}
-		p, err := parseEndpoint(spec, "")
-		if err != nil {
-			return fmt.Errorf("invalid proxy %q in export file: %w", node.Name, err)
-		}
-		spec.URL = canonicalProxyURL(spec.URL)
-		item := pendingImport{name: node.Name, spec: spec, endpoint: p}
-		if p.protocol == "ssh" {
-			if node.Credential != "" {
-				return fmt.Errorf("proxy %q: SSH jumps do not use proxy credentials", node.Name)
-			}
-		} else if node.Credential != "" {
-			plain := []byte(node.Credential)
-			if err := validatePlainCredential(plain); err != nil {
-				clear(plain)
-				return fmt.Errorf("proxy %q: %w", node.Name, err)
-			}
-			item.cred = plain
-		}
-		pending = append(pending, item)
-	}
-	replaced := 0
-	for _, item := range pending {
-		if _, exists := f.Proxies[item.name]; exists {
-			if !*replace {
-				return fmt.Errorf("proxy %q already exists, use --replace to overwrite", item.name)
-			}
-			replaced++
-		}
-	}
-	if len(pending) == 0 {
-		fmt.Fprintf(stderr, "No proxies to import from %s\n", inPath)
-		return nil
-	}
-	for i := range pending {
-		item := &pending[i]
-		if len(item.cred) == 0 {
+			skipped++
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q: %v", node.Name, err))
 			continue
 		}
-		token, err := sealLocal(item.endpoint.scope(), item.cred)
+		spec, p, err := importedNodeSpec(node)
 		if err != nil {
+			skipped++
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q: %v", node.Name, err))
+			continue
+		}
+		var plain []byte
+		if p.protocol == "ssh" {
+			if node.Credential != "" {
+				skipped++
+				skippedReasons = append(skippedReasons, fmt.Sprintf("%q: SSH jumps do not use proxy credentials", node.Name))
+				continue
+			}
+		} else if node.Credential != "" {
+			plain = []byte(node.Credential)
+			if err := validatePlainCredential(plain); err != nil {
+				clear(plain)
+				skipped++
+				skippedReasons = append(skippedReasons, fmt.Sprintf("%q: %v", node.Name, err))
+				continue
+			}
+		}
+		id := p.identity()
+		matches := identityNames[id]
+		target := ""
+		aliasIgnored := false
+		switch {
+		case len(matches) > 0 && slices.Contains(matches, node.Name):
+			target = node.Name
+		case len(matches) == 1:
+			target = matches[0]
+			aliasIgnored = true
+		case len(matches) > 1:
+			clear(plain)
+			skipped++
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q: endpoint matches multiple saved nodes", node.Name))
+			continue
+		default:
+			if _, exists := f.Proxies[node.Name]; exists {
+				clear(plain)
+				skipped++
+				skippedReasons = append(skippedReasons, fmt.Sprintf("%q: name is already used by another endpoint", node.Name))
+				continue
+			}
+			target = node.Name
+		}
+		old, exists := f.Proxies[target]
+		if exists && len(plain) == 0 {
+			spec.ProxyAuth = old.ProxyAuth
+		}
+		if len(plain) > 0 {
+			token, err := sealLocal(p.scope(), plain)
+			clear(plain)
+			if err != nil {
+				return err
+			}
+			spec.ProxyAuth = token
+		}
+		f.Proxies[target] = spec
+		if !exists {
+			added++
+			identityNames[id] = append(identityNames[id], target)
+		} else {
+			updated++
+			if aliasIgnored {
+				aliasesIgnored++
+			}
+		}
+	}
+	if added > 0 || updated > 0 {
+		if err := saveConfig(path, f); err != nil {
 			return err
 		}
-		item.spec.ProxyAuth = token
 	}
-	for _, item := range pending {
-		f.Proxies[item.name] = item.spec
+	if !envelope.Encrypted {
+		fmt.Fprintln(stderr, "Warning: this export file was not encrypted; delete it after import.")
 	}
-	if err := saveConfig(path, f); err != nil {
-		return err
+	fmt.Fprintf(stderr, "Imported proxies: %d added, %d updated, %d skipped\n", added, updated, skipped)
+	if aliasesIgnored > 0 {
+		fmt.Fprintf(stderr, "Kept existing names for %d duplicate endpoint(s).\n", aliasesIgnored)
 	}
-	fmt.Fprintf(stderr, "Imported %d proxies (%d replaced) from %s\n", len(pending), replaced, inPath)
+	for _, reason := range skippedReasons {
+		fmt.Fprintf(stderr, "Skipped %s\n", reason)
+	}
 	return nil
 }

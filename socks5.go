@@ -88,7 +88,7 @@ func (p endpoint) socksConnect(ctx context.Context, target string) (tunnel, erro
 }
 
 func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget) error {
-	plain, err := p.credentialBytes(true, true)
+	plain, err := p.credentialBytes(true)
 	if err != nil {
 		return err
 	}

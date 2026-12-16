@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 )
@@ -12,19 +13,25 @@ func TestHelp(t *testing.T) {
 	t.Setenv("PROXY_AUTH", "private-placeholder")
 	for _, tc := range []struct{ command, want string }{
 		{"help", "ProxyCommand ssh-ferry %h %p work"}, {"help", "ProxyCommand ssh-ferry --mode proxy %h %p work"}, {"-h", "ssh-ferry setup"}, {"--help", "ssh-ferry check"},
-		{"help setup", "--from-env"}, {"setup --help", "--token-stdin"}, {"help auth", "auth set"},
-		{"auth --help", "token alice"}, {"token --help", "--from-env"}, {"help check", "--mode direct"},
+		{"help setup", "auth import NAME"}, {"setup --help", "setup"}, {"help auth", "auth set"},
+		{"auth --help", "auth remove"}, {"token --help", "--output"}, {"help config", "config user-agent"},
+		{"config --help", "user_agent"}, {"help check", "--mode direct"},
 		{"check --help", "--check"}, {"help cache", "cache clear HOST"}, {"cache --help", "adaptive"},
-		{"help options", "--direct-timeout"}, {"proxy --help", "ssh://"}, {"help proxy", "ferry://"},
-		{"help proxy", "socks5://"}, {"help rm", "rm NAME"}, {"help export", "--password-stdin"},
-		{"help import", "--replace"}, {"help rename", "rename OLD NEW"},
+		{"help options", "--direct-timeout"}, {"help nodes", "ferry://"}, {"help nodes", "socks5://"},
+		{"help rm", "rm NAME"}, {"help export", "--password-stdin"}, {"help import", "端点身份"},
+		{"help rename", "rename OLD NEW"},
 	} {
 		var out, log bytes.Buffer
 		if err := run(strings.Fields(tc.command), nil, &out, &log); err != nil || log.Len() != 0 || !strings.Contains(out.String(), tc.want) || strings.Contains(out.String(), "private-placeholder") {
 			t.Fatal(tc.command, err, log.String())
 		}
 	}
-	for _, args := range [][]string{{"check"}, {"help", "invalid"}} {
+	for _, args := range [][]string{{"help", "proxy"}, {"help", "invalid"}} {
+		if err := run(args, nil, io.Discard, io.Discard); err == nil {
+			t.Fatal("legacy or invalid help topic accepted", args)
+		}
+	}
+	for _, args := range [][]string{{"check"}} {
 		var out, log bytes.Buffer
 		if err := run(args, nil, &out, &log); err == nil {
 			t.Fatal(args)

@@ -18,7 +18,7 @@ var errNoProxy = errors.New("no proxy selected, run ssh-ferry setup NAME URL or 
 // keys remain readable, including raw endpoints saved by previous versions.
 func validateAlias(name string) error {
 	switch name {
-	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "setup", "add", "rm", "rename", "export", "import", "cache":
+	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "setup", "add", "rm", "rename", "export", "import", "config", "cache":
 		return fmt.Errorf("%q is a command, choose another proxy name", name)
 	}
 	return validateAliasSyntax(name)
@@ -119,8 +119,6 @@ func (f fileConfig) resolveProxy(explicit, protocol string) (key, source string,
 		return key, source, endpoint{}, errNoProxy
 	}
 	spec := f.proxySpec(key)
-	global := spec.ProxyAuth == "" && f.ProxyAuth != ""
-	spec.ProxyAuth = cmp.Or(spec.ProxyAuth, f.ProxyAuth)
 	p, err = parseEndpoint(spec, cmp.Or(protocol, os.Getenv("SSH_PROXY_PROTOCOL")))
 	if err != nil {
 		if source == "config" {
@@ -128,7 +126,6 @@ func (f fileConfig) resolveProxy(explicit, protocol string) (key, source string,
 		}
 		return "", "", endpoint{}, err
 	}
-	p.globalAuth = global
 	return
 }
 
