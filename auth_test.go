@@ -28,7 +28,7 @@ func TestNodeCredentialEncryptionAndRemoval(t *testing.T) {
 	const password = "user test:複合 密码!"
 	legacy := base64.StdEncoding.EncodeToString([]byte("alice:" + password))
 	var out, stderr bytes.Buffer
-	if err := run([]string{"auth", "set", "--user", "alice", "--password-stdin", "beta"}, strings.NewReader(password+"\n"), &out, &stderr); err != nil {
+	if err := run([]string{"key", "beta", "--user", "alice", "--password-stdin"}, strings.NewReader(password+"\n"), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 || strings.Contains(stderr.String(), password) {
@@ -76,7 +76,7 @@ func TestNodeCredentialEncryptionAndRemoval(t *testing.T) {
 	if err := os.Chmod(key, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "remove", "beta"}, nil, io.Discard, &stderr); err != nil {
+	if err := run([]string{"key", "beta", "--clear"}, nil, io.Discard, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	c, _ = loadConfig(options{}, "beta")
@@ -100,7 +100,7 @@ func TestLegacyEnvImportAndConnect(t *testing.T) {
 	t.Setenv("PROXY_AUTH", legacy)
 	out.Reset()
 	log.Reset()
-	if err := run([]string{"auth", "import", "local", "--from-env"}, nil, &out, &log); err != nil {
+	if err := run([]string{"key", "local", "--env"}, nil, &out, &log); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PROXY_AUTH", "")
@@ -118,7 +118,7 @@ func TestLegacyEnvImportAndConnect(t *testing.T) {
 	}
 	for _, proto := range []string{"https", "h2", "http3", "ferry"} {
 		var log bytes.Buffer
-		if err := run([]string{"--mode", "proxy", "--check", "--debug", "--protocol", proto, "remote.test", "22", "local"}, nil, io.Discard, &log); err != nil {
+		if err := run([]string{"--mode", "proxy", "--check", "-v", "--protocol", proto, "remote.test", "22", "local"}, nil, io.Discard, &log); err != nil {
 			t.Fatal(proto, err)
 		}
 		if strings.Contains(log.String(), testAuth) || strings.Contains(log.String(), legacy) || strings.Contains(log.String(), tokenPrefix) {
@@ -133,7 +133,7 @@ func TestLegacyFileImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := writeFile(t, "legacy.txt", []byte(base64.StdEncoding.EncodeToString([]byte(testAuth))+"\n"))
-	if err := run([]string{"auth", "import", "work", legacy}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "work", legacy}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := configPath("")
@@ -154,46 +154,126 @@ func TestLegacyFileImport(t *testing.T) {
 	}
 }
 
-func TestTokenReusesSavedNodeCredential(t *testing.T) {
+func TestKeyGenerateRequiresSavedFlagToReuseAndWorksFromSources(t *testing.T) {
 	exampleNodes(t)
-	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "delta"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	code := writeFile(t, "code", []byte("reuse passphrase"))
+	// Without --saved, --gen does not silently reuse the admin's saved credential.
+	if err := run([]string{"key", "--gen", "delta", "--code-file", code}, strings.NewReader("not a terminal\n"), io.Discard, io.Discard); err == nil {
+		t.Fatal("gen silently reused saved credential without --saved")
+	}
 	var out, stderr bytes.Buffer
-	if err := run([]string{"token", "--proxy", "delta", "--code-file", code}, nil, &out, &stderr); err != nil {
+	if err := run([]string{"key", "--gen", "delta", "--saved", "--code-file", code}, nil, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	token := strings.TrimSpace(out.String())
 	if !strings.HasPrefix(token, tokenPrefix) {
 		t.Fatal("token missing")
 	}
-	if err := run([]string{"auth", "remove", "delta"}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "--clear"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "import", "delta", "--token-stdin", "--code-file", code}, strings.NewReader(token+"\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "--stdin", "--code-file", code}, strings.NewReader(token+"\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	c, _ := loadConfig(options{mode: "proxy"}, "delta")
 	if _, err := c.proxy.authorization(); err != nil {
 		t.Fatal("token did not reuse the saved credential", err)
 	}
+
+	// Generate from plain user:pass file and custom env variable.
+	acct := writeFile(t, "account.txt", []byte(testAuth+"\n"))
+	out.Reset()
+	if err := run([]string{"key", "--gen", "delta", "-f", acct, "--code-file", code}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fromFile := strings.TrimSpace(out.String())
+	t.Setenv("CUSTOM_PROXY_CRED", base64.StdEncoding.EncodeToString([]byte(testAuth)))
+	out.Reset()
+	if err := run([]string{"key", "--gen", "delta", "--env=CUSTOM_PROXY_CRED", "--code-file", code}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fromEnv := strings.TrimSpace(out.String())
+	for _, tok := range []string{fromFile, fromEnv} {
+		if err := run([]string{"key", "delta", "--clear"}, nil, io.Discard, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"key", "delta", "--stdin", "--code-file", code}, strings.NewReader(tok+"\n"), io.Discard, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		c, _ = loadConfig(options{mode: "proxy"}, "delta")
+		header, err := c.proxy.authorization()
+		if err != nil || header != "Basic "+base64.StdEncoding.EncodeToString([]byte(testAuth)) {
+			t.Fatal("generated key from source unusable", err)
+		}
+	}
 }
 
-func TestAuthRejectsInvalidInput(t *testing.T) {
+func TestKeyInteractivePasteAndTTYFallback(t *testing.T) {
+	exampleNodes(t)
+	code := writeFile(t, "code", []byte("tty passphrase 123"))
+	var out bytes.Buffer
+	if err := run([]string{"key", "--gen", "delta", "--user", "dummy", "--password-stdin", "--code-file", code}, strings.NewReader("unit test\n"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimSpace(out.String())
+
+	origCheck := isTTYFallbackReader
+	origRead := readTTYSecret
+	t.Cleanup(func() {
+		isTTYFallbackReader = origCheck
+		readTTYSecret = origRead
+	})
+
+	// 1. Interactive paste of sf1: token directly in `ssh-ferry key delta`
+	prompts := [][]byte{[]byte(token), []byte("tty passphrase 123")}
+	isTTYFallbackReader = func(io.Reader) bool { return true }
+	readTTYSecret = func(_ io.Writer, _ string) ([]byte, error) {
+		v := append([]byte(nil), prompts[0]...)
+		prompts = prompts[1:]
+		return v, nil
+	}
+	if err := run([]string{"key", "delta"}, strings.NewReader(""), io.Discard, io.Discard); err != nil {
+		t.Fatal("interactive sf1 paste failed:", err)
+	}
+	c, _ := loadConfig(options{mode: "proxy"}, "delta")
+	header, err := c.proxy.authorization()
+	if err != nil || header != "Basic "+base64.StdEncoding.EncodeToString([]byte(testAuth)) {
+		t.Fatal("interactive sf1 paste credential unusable", err)
+	}
+
+	// 2. Piped --stdin without --code-file falls back to TTY for passphrase.
+	if err := run([]string{"key", "delta", "--clear"}, nil, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	readTTYSecret = func(_ io.Writer, _ string) ([]byte, error) {
+		return []byte("tty passphrase 123"), nil
+	}
+	if err := run([]string{"key", "delta", "--stdin"}, strings.NewReader(token+"\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal("--stdin tty fallback failed:", err)
+	}
+	c, _ = loadConfig(options{mode: "proxy"}, "delta")
+	if _, err := c.proxy.authorization(); err != nil {
+		t.Fatal("tty fallback credential unusable", err)
+	}
+}
+
+func TestKeyRejectsInvalidInputAndRemovedCommands(t *testing.T) {
 	isolated(t)
 	for _, args := range [][]string{
-		{"auth", "set", "--user", "alice"},
-		{"auth", "set", "--user", "alice", "--password-stdin"},
-		{"auth", "set", "--user", "alice", "--password-stdin", "ssh://u@localhost"},
-		{"auth", "import"},
-		{"auth", "import", "beta"},
-		{"auth", "import", "beta", "--from-env", "--token-stdin"},
-		{"auth", "token"},
-		{"auth", "unlock", "beta"},
-		{"auth", "lock", "beta"},
-		{"auth", "list"},
-		{"auth", "upgrade", "beta"},
+		{"key"},
+		{"key", "beta", "--user", "alice", "--password-stdin"},
+		{"key", "beta", "--user", "alice", "--password-stdin", "extra"},
+		{"key", "beta", "--env", "--stdin"},
+		{"key", "beta", "--saved"},
+		{"key", "beta", "-o", "out.key"},
+		{"key", "beta", "--clear", "--env"},
+		{"key", "--gen", "--clear"},
+		{"key", "--gen", "--force"},
+		{"auth", "set", "beta"},
+		{"token", "--proxy", "beta"},
 	} {
 		err := run(args, strings.NewReader("pw\nextra\n"), io.Discard, io.Discard)
 		if err == nil {
@@ -208,7 +288,7 @@ func TestPortableTokens(t *testing.T) {
 	issuerCode := writeFile(t, "issuer-code", []byte(passphrase))
 	gen := func() string {
 		var out, stderr bytes.Buffer
-		err := run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", issuerCode}, strings.NewReader("unit test"), &out, &stderr)
+		err := run([]string{"key", "--gen", "delta", "--user", "dummy", "--password-stdin", "--code-file", issuerCode}, strings.NewReader("unit test"), &out, &stderr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,14 +315,14 @@ func TestPortableTokens(t *testing.T) {
 	path, _ := configPath("")
 	before, _ := os.ReadFile(path)
 	wrongCode := writeFile(t, "recipient-code", []byte("wrong passphrase 123"))
-	err := run([]string{"auth", "import", "delta", "--token-stdin", "--code-file", wrongCode}, strings.NewReader(first+"\n"), io.Discard, io.Discard)
+	err := run([]string{"key", "delta", "--stdin", "--code-file", wrongCode}, strings.NewReader(first+"\n"), io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "verification failed") {
 		t.Fatal("wrong passphrase accepted", err)
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
 		t.Fatal("failed token import modified config")
 	}
-	err = run([]string{"auth", "import", "beta", "--token-stdin", "--code-file", issuerCode}, strings.NewReader(first+"\n"), io.Discard, io.Discard)
+	err = run([]string{"key", "beta", "--stdin", "--code-file", issuerCode}, strings.NewReader(first+"\n"), io.Discard, io.Discard)
 	if err == nil {
 		t.Fatal("token accepted for another proxy identity")
 	}
@@ -250,12 +330,12 @@ func TestPortableTokens(t *testing.T) {
 	if tampered == first {
 		tampered = first[:len(first)-1] + "B"
 	}
-	if err := run([]string{"auth", "import", "delta", "--token-stdin", "--code-file", issuerCode}, strings.NewReader(tampered+"\n"), io.Discard, io.Discard); err == nil {
+	if err := run([]string{"key", "delta", "--stdin", "--code-file", issuerCode}, strings.NewReader(tampered+"\n"), io.Discard, io.Discard); err == nil {
 		t.Fatal("tampered token accepted")
 	}
 	recipientCode := writeFile(t, "recipient-code", []byte(passphrase))
 	t.Setenv("PROXY_AUTH", first)
-	if err := run([]string{"auth", "import", "delta", "--from-env", "--code-file", recipientCode}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "--env", "--code-file", recipientCode}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var f fileConfig
@@ -279,15 +359,15 @@ func TestTokenOutputFileAndPassphraseLength(t *testing.T) {
 	exampleNodes(t)
 	shortCode := writeFile(t, "short-code", []byte("1234567"))
 	var out, stderr bytes.Buffer
-	err := run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", shortCode, "--output", filepath.Join(t.TempDir(), "token")}, strings.NewReader("unit test\n"), &out, &stderr)
+	err := run([]string{"key", "--gen", "delta", "--user", "dummy", "--password-stdin", "--code-file", shortCode, "-o", filepath.Join(t.TempDir(), "token")}, strings.NewReader("unit test\n"), &out, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "at least 8") {
 		t.Fatal("short passphrase accepted", err)
 	}
 	code := writeFile(t, "code", []byte("12345678"))
-	path := filepath.Join(t.TempDir(), "work.token")
+	path := filepath.Join(t.TempDir(), "work.key")
 	out.Reset()
 	stderr.Reset()
-	if err := run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "--output", path}, strings.NewReader("unit test\n"), &out, &stderr); err != nil {
+	if err := run([]string{"key", "--gen", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "-o", path}, strings.NewReader("unit test\n"), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 {
@@ -302,17 +382,17 @@ func TestTokenOutputFileAndPassphraseLength(t *testing.T) {
 		t.Fatal("token file content")
 	}
 	original := append([]byte(nil), data...)
-	err = run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "--output", path}, strings.NewReader("unit test\n"), io.Discard, io.Discard)
+	err = run([]string{"key", "-g", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "--output", path}, strings.NewReader("unit test\n"), io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatal("token file overwritten", err)
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(original, after) {
 		t.Fatal("existing token file changed")
 	}
-	if err := run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "--output", path, "--force"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "-g", "delta", "--user", "dummy", "--password-stdin", "--code-file", code, "-o", path, "--force"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "import", "delta", path, "--code-file", code}, nil, io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "-f", path, "--code-file", code}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	c, err := loadConfig(options{mode: "proxy"}, "delta")
@@ -328,7 +408,7 @@ func TestLegacyTokenInConfigRequiresImport(t *testing.T) {
 	exampleNodes(t)
 	code := writeFile(t, "code", []byte("legacy token passphrase"))
 	var out, stderr bytes.Buffer
-	if err := run([]string{"token", "--proxy", "delta", "--user", "dummy", "--password-stdin", "--code-file", code}, strings.NewReader("unit test\n"), &out, &stderr); err != nil {
+	if err := run([]string{"key", "--gen", "delta", "--user", "dummy", "--password-stdin", "--code-file", code}, strings.NewReader("unit test\n"), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	token := strings.TrimSpace(out.String())
@@ -350,7 +430,7 @@ func TestLegacyTokenInConfigRequiresImport(t *testing.T) {
 	if _, err := c.proxy.authorization(); err == nil || !strings.Contains(err.Error(), "not in the current local format") {
 		t.Fatal("legacy token in config was not rejected safely", err)
 	}
-	if err := run([]string{"auth", "import", "delta", "--token-stdin", "--code-file", code}, strings.NewReader(token+"\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "delta", "--stdin", "--code-file", code}, strings.NewReader(token+"\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	c, _ = loadConfig(options{mode: "proxy"}, "delta")

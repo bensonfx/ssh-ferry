@@ -191,24 +191,26 @@ func sealBackup(payload backupPayload, password []byte) ([]byte, error) {
 }
 
 func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry export [--config PATH] [--plain] [--password-stdin] [--force] FILE"
+	const usage = "usage: ssh-ferry export [--config PATH] [--no-credentials] [--plain] [--password-stdin] [--force] FILE"
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
+	noCredentials := fs.Bool("no-credentials", false, "export node definitions without saved credentials")
 	plain := fs.Bool("plain", false, "write credentials without encryption")
 	force := fs.Bool("force", false, "overwrite an existing export file")
 	pipe := fs.Bool("password-stdin", false, "read the export password from stdin")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, pos := splitInterspersedFlags(args, map[string]bool{"config": true})
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() != 1 || *plain && *pipe {
+	if len(pos) != 1 || *plain && *pipe {
 		return errors.New(usage)
 	}
-	outPath, err := expand(fs.Arg(0))
+	outPath, err := expand(pos[0])
 	if err != nil {
 		return err
 	}
@@ -237,7 +239,7 @@ func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 			if spec.ProxyAuth != "" {
 				return fmt.Errorf("export %q: SSH jumps do not use proxy credentials", name)
 			}
-		} else {
+		} else if !*noCredentials {
 			credential, err := f.savedCredential(name)
 			if err != nil {
 				return fmt.Errorf("export %q: %w", name, err)
@@ -261,7 +263,9 @@ func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 		if err == nil {
 			data = append(data, '\n')
 		}
-		warning = "Warning: this export is not encrypted and contains proxy credentials. Keep it private."
+		if !*noCredentials {
+			warning = "Warning: this export is not encrypted and contains proxy credentials. Keep it private."
+		}
 	} else {
 		var password []byte
 		password, err = readBackupPassword(in, stderr, *pipe, true)
@@ -310,22 +314,26 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
 	pipe := fs.Bool("password-stdin", false, "read the export password from stdin")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, pos := splitInterspersedFlags(args, map[string]bool{"config": true})
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() != 1 {
+	if len(pos) != 1 {
 		return errors.New(usage)
 	}
-	inPath, err := expand(fs.Arg(0))
+	inPath, err := expand(pos[0])
 	if err != nil {
 		return err
 	}
 	data, err := os.ReadFile(inPath)
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(strings.TrimSpace(string(data)), tokenPrefix) {
+		return errors.New("this is a single-proxy key file (sf1:); run 'ssh-ferry key NAME -f FILE' or 'ssh-ferry setup NAME URL -f FILE'")
 	}
 	var envelope backupFile
 	if err := decodeStrict(data, &envelope); err != nil {

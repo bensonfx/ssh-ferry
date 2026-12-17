@@ -10,6 +10,7 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
 
 首次连接（无内置节点，先将示例地址和账号换成自己的）
   1. ssh-ferry setup work https://proxy.example.com:443
+     （可输入用户名密码，也可直接粘贴管理员分发的 sf1: 密文或加 -f work.key）
   2. ssh-ferry --check 10.20.0.8 22    检查自动选路，查看 via=direct 或代理协议
   3. ssh -o 'ProxyCommand=ssh-ferry %h %p' alice@10.20.0.8
 
@@ -27,23 +28,21 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
 未选择代理时，自动模式仍可直连允许的内网目标。add 只保存节点，运行 ssh-ferry work 选为默认。
 
 常用命令
-  ssh-ferry list                    列出节点、凭据状态和编号，不带参数也可查看
+  ssh-ferry list                    列出节点、密钥状态和编号，不带参数也可查看
   ssh-ferry status                  查看当前模式、代理和配置文件路径
-  ssh-ferry work                    切换节点，也可用编号或 - 切回上一个
-  ssh-ferry add NAME URL            只新增或更新节点，不修改凭据和默认选择
-  ssh-ferry setup NAME [URL]        交互输入凭据并选为默认节点
-  ssh-ferry auth set NAME           更新节点的本机加密凭据
-  ssh-ferry auth import NAME FILE   导入 token 或旧 Base64 凭据
-  ssh-ferry auth import NAME --from-env   转换并导入旧 PROXY_AUTH
-  ssh-ferry token --proxy work      用节点已保存凭据生成可分发密文
-  ssh-ferry token --proxy work --output work.token   写入私有 token 文件
+  ssh-ferry use work                切换默认节点（也可直接 ssh-ferry work、编号或 -）
+  ssh-ferry add NAME URL            新增节点（可选 --use 设为默认、-f FILE/--env 导入密钥）
+  ssh-ferry setup NAME [URL]        交互配置节点和密钥（支持密码、sf1 密文或文件）并设为默认
+  ssh-ferry set NAME [选项]         修改节点 URL、协议、SNI、跳板参数或别名
+  ssh-ferry rename OLD NEW          修改节点名称，保留密钥和选择
   ssh-ferry rm NAME                 删除节点，必要时清空默认选择
-  ssh-ferry rename OLD NEW          修改节点名称，保留凭据和选择
-  ssh-ferry export FILE             导出节点和凭据（默认加密）
-  ssh-ferry import FILE             合并导入节点和凭据，不改变默认选择
+  ssh-ferry key NAME                本机配置/导入/更新节点密钥（支持粘贴 sf1 密文、-f、--env、--clear）
+  ssh-ferry key --gen [NAME | URL]  为他人生成可分发 sf1 密文（加 -o work.key 导出文件）
+  ssh-ferry export FILE             导出节点和密钥（默认加密，--no-credentials 可不含密钥）
+  ssh-ferry import FILE             合并导入节点和密钥，不改变默认选择
   ssh-ferry check 10.20.0.8         强制测试代理隧道，默认端口 22
   ssh-ferry cache                   查看加密选路缓存统计
-  ssh-ferry config user-agent [VALUE | --reset]  查看、保存或恢复默认 User-Agent
+  ssh-ferry config [KEY [VALUE]]    查看或修改全局配置（mode、user-agent、超时、verbose 等）
   ssh-ferry version                 显示版本和平台
 
 连接选项放在 HOST 前，如 ProxyCommand ssh-ferry --mode proxy %h %p
@@ -51,112 +50,140 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   --protocol https|http2|http3|ferry|socks5|socks5h|ssh  中转传输，兼容 h2/h3
   --user-agent VALUE               仅本次 HTTP CONNECT 覆盖 User-Agent
   --cache safe|adaptive|off         默认 safe，可用 --no-cache 临时绕过
-  --debug                           在 stderr 显示路径和耗时，不影响 SSH 数据
+  -v, -vv, -vvv                    在 stderr 输出 1–3 级排障信息（兼容 --v/--vv/--vvv），不影响 SSH 数据
 
-更多用法  ssh-ferry help setup
-其他主题  token、auth、list、export、import、config、check、cache、options`
+更多用法  ssh-ferry help key
+其他主题  setup、nodes、set、export、import、config、check、cache、options`
 
 const setupHelp = `ssh-ferry setup [选项] NAME [URL]
-  ssh-ferry setup work https://proxy.example.com:443   新建或更新节点并配置凭据
-  ssh-ferry setup work                                 已有节点，更新凭据并选为默认
-  ssh-ferry setup jump ssh://user@jump.example.com     添加 SSH 跳板并选为默认
+  ssh-ferry setup work https://proxy.example.com:443            交互输入用户名密码或直接粘贴 sf1 密文
+  ssh-ferry setup work https://proxy.example.com:443 -f work.key 从管理员分发的密文文件导入并设为默认
+  ssh-ferry setup work                                           已有节点，更新密钥并选为默认
+  ssh-ferry setup jump ssh://user@jump.example.com               添加 SSH 跳板并选为默认
 
-setup 是交互式便利命令：保存节点定义，提示隐藏输入代理用户名和密码，
+setup 是交互式便利命令：保存节点定义，引导导入 sf1: 密文或隐藏输入代理用户名和密码，
 用本机主密钥加密保存，然后选为默认节点。SSH 跳板使用私钥或 SSH agent。
-创建或更新节点本身请用 add；只更新凭据、不改默认节点请用 auth set 或 auth import。
-接收管理员 token 时，先 add NAME URL，再 auth import NAME token 文件并选择节点。
-
-setup 不接受旧的导入参数；旧 PROXY_AUTH 用 ssh-ferry auth import NAME --from-env。
-自动化请使用 add + auth set/import + ssh-ferry NAME，避免在终端输入密码。
+支持 -f/--file FILE、--env[=VAR]、--stdin、--user/--password-stdin、--code-file FILE。
+只管理密钥而不切换默认节点请用 key；只维护节点属性请用 add 或 set。
 用 --config FILE 指定配置文件，--server-name NAME 指定 TLS 验证名。
 用 ssh-ferry status 确认当前代理和配置路径。`
 
-const nodeHelp = `ssh-ferry list [--json]       列出节点、凭据状态和编号，* 为默认，- 为上一次选择
-ssh-ferry status [--json]     查看生效配置、当前代理和凭据状态
-ssh-ferry add NAME URL        添加或更新节点，保留原默认选择和同身份凭据
-ssh-ferry setup NAME [URL]    交互设置凭据并选为默认节点
+const nodeHelp = `ssh-ferry list [--json]       列出节点、密钥状态和编号，* 为默认，- 为上一次选择
+ssh-ferry status [--json]     查看生效配置、当前代理和密钥状态
+ssh-ferry add [选项] NAME URL 添加或更新节点（可用 --use 设为默认，-f/--env 同时导入密钥）
+ssh-ferry set [选项] NAME     单独修改已有节点的 URL、协议、SNI、跳板参数或名称
+ssh-ferry setup NAME [URL]    交互配置密钥（支持密文、文件或密码）并选为默认节点
 ssh-ferry rm NAME             删除节点；若为默认项则清空选择，不自动改选
-ssh-ferry rename OLD NEW      修改名称，保留节点配置、凭据和选择
-ssh-ferry NAME | NUMBER | -   按完整名称或编号切换或返回上一节点
+ssh-ferry rename OLD NEW      修改名称，保留节点配置、密钥和选择
+ssh-ferry use NAME | NUM | -  切换默认节点（也可直接运行 ssh-ferry NAME | NUMBER | -）
 
 别名须精确匹配，不能使用纯数字、命令名或以 - 开头。
 首次使用没有默认代理，请先添加并选择自己的节点。切换只修改保存的默认节点。
 生效顺序为第三个参数、SSH_PROXY_SERVER、已保存的默认节点。
-add 可用 --server-name、--identity-file 和 --known-hosts 保存节点参数。
 
   ssh-ferry add work ferry://proxy.example.com:443
-  ssh-ferry work
+  ssh-ferry set work --protocol http3
+  ssh-ferry set work --server-name gateway.example.com
+  ssh-ferry use work
   ssh-ferry add --identity-file ~/.ssh/id_ed25519 jump ssh://user@jump.example.com
   ssh-ferry rm backup
   ssh-ferry rename office work
 
-删除和改名按完整名称匹配，不接受编号。
-凭据按节点保存在 config.json 中并用本机密钥加密；list/status 只显示状态。
-已有本地加密凭据继续可读，旧的独立凭据文件只读兼容，不再新建。
+set 修改示例
+  --url URL                    修改完整代理地址
+  --protocol PROTO             只切换协议（同协议族内切换自动保留已有密钥）
+  --server-name NAME           修改 TLS SNI（传 "" 可清除）
+  --identity-file PATH         修改 SSH 跳板私钥（传 "" 可清除）
+  --known-hosts PATH           修改 SSH known_hosts（传 "" 可清除）
+  --require-auth=true|false    设置是否要求认证
+  --name NEW                   同步修改节点名称
+
+删除和改名按完整名称匹配，不接受编号。更改代理地址、TLS 身份或协议族会自动清除旧密钥。
 支持 https://、http2://（兼容 h2://）、http3://（兼容 h3://）、ferry://、
 socks5://、socks5h:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
-SOCKS5 的 socks5 在本地解析目标，socks5h 交给代理解析，默认端口 1080。
-用 --server-name 指定 TLS 验证名；SSH 跳板可用 Agent、--identity-file 和 --known-hosts。`
+SOCKS5 的 socks5 在本地解析目标，socks5h 交给代理解析，默认端口 1080。`
 
-const authHelp = `ssh-ferry auth 节点凭据管理
-  ssh-ferry auth set [--user USER] [--password-stdin] NAME   输入密码并本机加密保存
-  ssh-ferry auth import NAME FILE                           从 token 或旧 Base64 文件导入
-  ssh-ferry auth import NAME --from-env                     从旧 PROXY_AUTH 导入
-  ssh-ferry auth import NAME --token-stdin                  从标准输入导入 token
-  ssh-ferry auth remove NAME                               清除节点保存的凭据，保留节点
+const keyHelp = `ssh-ferry key  统一管理本机密钥与为他人生成密钥
 
-节点必须已存在；这些命令只更新凭据，不修改节点 URL 和默认选择。
-导入 token 时会提示输入口令，成功后在本机加密保存，不再保留解锁记录。
-auth import --from-env 是唯一保留的旧凭据入口，兼容 Base64 和旧 sf1 密文；
-成功后可直接 unset PROXY_AUTH。token 导入需要 --code-file FILE 或交互输入口令。
-自动化可使用 --password-stdin 和 --code-file FILE（0600 私有文件）。
-list 和 status 显示凭据是否已保存；不再提供 auth list、unlock、lock、upgrade。`
+1. 为本机节点配置 / 导入 / 更新 / 清除密钥（不改默认节点）
+  ssh-ferry key work                       隐藏输入：粘贴 sf1:... 密文或输入用户名+新密码
+  ssh-ferry key work -f work.key           从密文文件（sf1:）、Base64 或 user:pass 文件导入
+  ssh-ferry key work work.key              位置参数快捷导入文件
+  ssh-ferry key work --env                 从 PROXY_AUTH 环境变量导入（--env=VAR 指定变量名）
+  ssh-ferry key work --stdin               从标准输入读取密文（口令自动通过终端读取）
+  ssh-ferry key work --user alice          指定用户名更新密码（自动化可加 --password-stdin）
+  ssh-ferry key work --clear               清除该节点保存的密钥，保留节点
+
+2. 使用同一个命令为其他人生成可分发密钥（--gen / -g，纯本地无状态计算）
+  ssh-ferry key --gen work                 输入被分发账号密码与口令，输出单行 sf1:... 密文供复制
+  ssh-ferry key --gen work -o work.key     生成 0600 密文文件供分发（已有文件需加 --force）
+  ssh-ferry key --gen work -f account.txt  从账号文件（user:pass / sf1: / Base64）生成
+  ssh-ferry key --gen work --env           从环境变量生成
+  ssh-ferry key --gen work --saved         显式复用本机该节点已保存的凭据生成
+  ssh-ferry key --gen https://proxy.example.com:443 [--server-name NAME]  直接按地址生成
+
+说明
+  --gen 默认要求输入要分发的原始用户名和密码，避免误发管理员本机凭据；需复用本机凭据请显式加 --saved。
+  解锁/加密口令至少 8 个字符；自动化可配合 --code-file FILE（0600 私有文件）与 --password-stdin。
+  接收者导入密文时无需知道原始用户名和密码，导入后转存为本机主密钥加密的凭据。
+  旧的 auth 和 token 子命令已合并为 ssh-ferry key。`
 
 const transferHelp = `ssh-ferry export [选项] FILE   导出节点定义和已保存凭据
 ssh-ferry import [选项] FILE   合并导入节点定义和凭据
 
 export
   默认用隐藏输入的口令加密（至少 8 个字符），非交互可加 --password-stdin。
-  --plain 才会写出明文并警告。已有文件默认不覆盖，使用 --force 才覆盖。
+  --no-credentials 只导出节点列表（不含凭据）；--plain 才会写出明文并警告。
+  已有文件默认不覆盖，使用 --force 才覆盖。
   导出不包含默认选择、模式、缓存、本机主密钥；SSH 跳板只导出路径，不导出私钥。
-  导出文件不会覆盖 config.json。
 
 import
   先完整解密并校验，再用本机密钥重新加密凭据；不会保存明文。
   按代理端点身份合并更新，节点名作为本地别名：
   已有同端点更新节点定义和凭据，保留已有名称；名称已被其他端点占用时跳过并报告。
-  导入无凭据时保留已有节点的凭据；新节点没有凭据则保存为无凭据状态。
-  同一文件内重复端点会合并；冲突或非法条目跳过并报告，其余条目原子写入。
-  不会改变当前默认选择和上一次选择，不再提供 --replace。
-  明文导入成功后会提醒删除文件。
+  单节点 sf1: 密文文件请使用 ssh-ferry key NAME -f FILE 或 ssh-ferry setup NAME URL -f FILE。
+  不会改变当前默认选择和上一次选择；明文导入成功后请删除原文件。
 
   ssh-ferry export proxies.json
+  ssh-ferry export --no-credentials --plain nodes.json
   ssh-ferry import proxies.json
-  ssh-ferry export --plain --force proxies.json
-  ssh-ferry import --password-stdin proxies.json
+  ssh-ferry import --password-stdin proxies.json`
 
-导出/导入文件口令至少 8 个字符。口令与文件请通过分开的可信渠道传递。`
+const configHelp = `ssh-ferry config [--config PATH] [KEY [VALUE | --reset]]
 
-const configHelp = `ssh-ferry config user-agent [--config PATH] [VALUE | --reset]
+  ssh-ferry config                              查看当前全部全局配置
+  ssh-ferry config user-agent "Example/1.0"     设置 HTTP CONNECT 的 User-Agent
+  ssh-ferry config mode proxy                   设置默认模式（auto|direct|proxy）
+  ssh-ferry config direct-timeout 300ms         设置自动直连预算
+  ssh-ferry config connect-timeout 10s          设置建连及首包响应超时
+  ssh-ferry config fallback-delay 200ms         设置 ferry 模式下 TLS 延迟
+  ssh-ferry config idle-timeout 2m              设置会话无数据断开超时（默认 0s 关闭）
+  ssh-ferry config preconnect false             关闭预连接
+  ssh-ferry config cache-mode adaptive          设置路由缓存模式（safe|adaptive|off）
+  ssh-ferry config direct-cidrs 100.64.0.0/10   设置额外允许直连的网段
+  ssh-ferry config verbose 1                    设置默认调试级别（0..3 或 v/vv/vvv）
+  ssh-ferry config KEY --reset                  恢复某项的默认配置
 
-  ssh-ferry config user-agent                   查看当前值
-  ssh-ferry config user-agent "Example/1.0"     保存到 config.json 的 user_agent
-  ssh-ferry config user-agent --reset           删除覆盖，恢复动态默认值
-
-HTTP CONNECT 的 User-Agent 默认包含程序版本和平台，所有 HTTP 代理共用。
-连接时可用 --user-agent "Example/2.0" 仅覆盖当次连接。`
+连接时传入 --user-agent / --mode / -v 等参数只覆盖当次连接，不会修改 config.json。`
 
 const checkHelp = `ssh-ferry check [选项] HOST [PORT [代理]]   强制测试代理，默认端口 22
 ssh-ferry --check [选项] HOST PORT [代理]  遵循当前选路策略
 
-  ssh-ferry --check --debug 10.20.0.8 22
-  ssh-ferry --check --mode direct 10.20.0.8 22
-  ssh-ferry check --protocol ferry 10.20.0.8 22 work
-  ssh -o 'ProxyCommand=ssh-ferry --debug %h %p' alice@10.20.0.8
+  ssh-ferry --check -v 10.20.0.8 22
+  ssh-ferry --check -vv 10.20.0.8 22
+  ssh-ferry check -vvv --protocol ferry 10.20.0.8 22 work
+  ssh -o 'ProxyCommand=ssh-ferry -vv %h %p' alice@10.20.0.8
+
+-v   输出选路决策、直连/代理结果、耗时及断连原因
+-vv  增加配置摘要、DNS 解析过滤、预连接、TLS/ALPN 与 CONNECT/SOCKS5/SSH 阶段耗时
+-vvv 增加逐候选地址拨号详情、缓存 banner 验证与转发流统计
+
+连接防卡死保护：建连及隧道建立后首包响应受 --connect-timeout（默认 10s）保护；
+TCP/HTTP2/HTTP3/SSH 跳板约 25–30s 自动检测死连接；可选 --idle-timeout 限制无数据空闲超时；
+建议同时在 ~/.ssh/config 中配置 ServerAliveInterval 15 与 ServerAliveCountMax 3。
 
 via=direct 表示直连，via=https、h2、h3、socks5、socks5h 或 ssh 表示中转。
-两种检查均绕过缓存，不登录目标。验证真实登录和缓存命中请用最后一条命令。
-407 请检查代理凭据，502 请检查代理到目标的连通性。`
+两种检查均绕过缓存，不登录目标。407 请检查代理密钥，502 请检查代理到目标的连通性。`
 
 const cacheHelp = `ssh-ferry cache                     查看统计，不显示目标地址
 ssh-ferry cache prune               删除过期或超限记录
@@ -172,23 +199,6 @@ ssh-ferry cache reset               清空并轮换缓存密钥，保留代理�
 慢速内网可能提前走代理。off 完全关闭。可用 SSH_FERRY_CACHE 设置模式。
 清除时使用实际主机名或 IP（%h）和端口（%p），不要填 SSH 别名。`
 
-const tokenHelp = `ssh-ferry token  为单个代理生成可交付的 sf1 密文
-  ssh-ferry token --proxy work                         复用节点已保存凭据
-  ssh-ferry token --proxy work --output work.token     写入私有文件
-  ssh-ferry token --proxy https://proxy.example.com:443  直接指定代理地址
-  ssh-ferry token --proxy work --user alice --password-stdin --code-file FILE
-
---proxy work 优先复用节点已保存的凭据；没有保存凭据时提示隐藏输入用户名、密码。
-口令至少 8 个字符，需要确认；--code-file FILE 必须为 0600 私有文件。
-默认向标准输出打印一行密文；--output FILE 写入同内容的 0600 文件，
-已有文件默认拒绝覆盖，使用 --force 才覆盖。密文不记录 URL 或节点名。
-仅生成密文，不连接代理、不保存账号密码或解锁记录、不切换默认节点。
-
-接收方已有节点：ssh-ferry auth import NAME FILE，按提示输入口令。
-接收方没有节点：先 ssh-ferry add NAME URL，再 auth import，最后用 NAME 选择节点。
-把代理地址、节点名、token 文件和口令通过分开的可信渠道交给接收者。
-接收者可以还原原密码，请给每位使用者分配独立账号。`
-
 // Resolve help before loading config or touching the credential and cache stores.
 func showHelp(out io.Writer, topic string) error {
 	var text string
@@ -197,14 +207,12 @@ func showHelp(out io.Writer, topic string) error {
 		text = overview
 	case "setup":
 		text = setupHelp
-	case "list", "status", "add", "rm", "rename", "nodes":
+	case "key":
+		text = keyHelp
+	case "list", "status", "add", "set", "use", "rm", "rename", "nodes":
 		text = nodeHelp
 	case "export", "import", "backup":
 		text = transferHelp
-	case "token":
-		text = tokenHelp
-	case "auth":
-		text = authHelp
 	case "config":
 		text = configHelp
 	case "check":

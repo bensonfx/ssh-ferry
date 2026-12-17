@@ -18,10 +18,22 @@ var errNoProxy = errors.New("no proxy selected, run ssh-ferry setup NAME URL or 
 // keys remain readable, including raw endpoints saved by previous versions.
 func validateAlias(name string) error {
 	switch name {
-	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "setup", "add", "rm", "rename", "export", "import", "config", "cache":
+	case "help", "version", "proxy", "list", "status", "check", "auth", "token", "key", "setup", "add", "set", "use", "rm", "rename", "export", "import", "config", "cache":
 		return fmt.Errorf("%q is a command, choose another proxy name", name)
 	}
 	return validateAliasSyntax(name)
+}
+
+func replaceProxyScheme(rawURL, proto string) (string, error) {
+	scheme, ok := normalizeProtocol(proto)
+	if !ok {
+		return "", errors.New("unsupported proxy protocol")
+	}
+	canonical := canonicalProxyScheme(scheme)
+	if i := strings.Index(rawURL, "://"); i >= 0 {
+		return canonical + rawURL[i:], nil
+	}
+	return canonical + "://" + rawURL, nil
 }
 
 func validateAliasSyntax(name string) error {

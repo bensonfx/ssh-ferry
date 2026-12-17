@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/term"
@@ -142,7 +143,7 @@ func sealLocal(scope string, plain []byte) (string, error) {
 func decodeLocalCredential(scope, raw string) ([]byte, error) {
 	encoded, ok := strings.CutPrefix(raw, localPrefix)
 	if !ok {
-		return nil, errors.New("credential is not in the current local format; run ssh-ferry auth set NAME or ssh-ferry auth import NAME to replace it")
+		return nil, errors.New("credential is not in the current local format; run ssh-ferry key NAME to replace it")
 	}
 	aead, err := localCipher(false)
 	if err != nil {
@@ -177,10 +178,6 @@ func decodeLegacyCredential(raw []byte) ([]byte, error) {
 	return plain, nil
 }
 
-func environmentAuth() string {
-	return os.Getenv("PROXY_AUTH")
-}
-
 func loadProfile(path string) (credential, error) {
 	var profile credential
 	data, err := os.ReadFile(path)
@@ -206,7 +203,7 @@ func (p endpoint) credentialBytes(require bool) ([]byte, error) {
 		entry, err := loadProfile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			if require && p.RequireAuth {
-				return nil, errors.New("run ssh-ferry auth set NAME or ssh-ferry auth import NAME for this proxy")
+				return nil, errors.New("run ssh-ferry key NAME for this proxy")
 			}
 			return nil, nil
 		}
@@ -233,6 +230,23 @@ func (p endpoint) authorization() (string, error) {
 	return "Basic " + base64.StdEncoding.EncodeToString(plain), nil
 }
 
+var isTTYFallbackReader = func(in io.Reader) bool { return in == os.Stdin }
+
+var readTTYSecret = func(stderr io.Writer, prompt string) ([]byte, error) {
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return nil, err
+	}
+	defer tty.Close()
+	if !term.IsTerminal(int(tty.Fd())) {
+		return nil, errors.New("not a terminal")
+	}
+	fmt.Fprint(stderr, prompt)
+	password, err := term.ReadPassword(int(tty.Fd()))
+	fmt.Fprintln(stderr)
+	return password, err
+}
+
 func readSecret(in io.Reader, stderr io.Writer, fromPipe bool, prompt string) ([]byte, error) {
 	const maxSize = 64 << 10
 	if fromPipe {
@@ -246,14 +260,18 @@ func readSecret(in io.Reader, stderr io.Writer, fromPipe bool, prompt string) ([
 		}
 		return bytes.TrimSuffix(bytes.TrimSuffix(buf, []byte("\n")), []byte("\r")), nil
 	}
-	f, ok := in.(*os.File)
-	if !ok || !term.IsTerminal(int(f.Fd())) {
-		return nil, errors.New("use a terminal or --password-stdin")
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(stderr, prompt)
+		password, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(stderr)
+		return password, err
 	}
-	fmt.Fprint(stderr, prompt)
-	password, err := term.ReadPassword(int(f.Fd()))
-	fmt.Fprintln(stderr)
-	return password, err
+	if isTTYFallbackReader(in) {
+		if secret, err := readTTYSecret(stderr, prompt); err == nil {
+			return secret, nil
+		}
+	}
+	return nil, errors.New("use a terminal or --password-stdin / --code-file")
 }
 
 func readNode(f fileConfig, name string) (proxySpec, endpoint, error) {
@@ -268,27 +286,207 @@ func readNode(f fileConfig, name string) (proxySpec, endpoint, error) {
 	return spec, p, nil
 }
 
-func importCredential(p endpoint, raw string, codeFile string, in io.Reader, stderr io.Writer) ([]byte, error) {
-	if strings.HasPrefix(raw, tokenPrefix) {
-		data, err := parseToken(raw)
-		if err != nil {
-			return nil, err
-		}
-		code, err := unlockCode(codeFile, in, stderr, false)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(code)
-		key := tokenKey(code, data[:saltSize])
-		defer clear(key)
-		return decryptToken(p.scope(), data, key)
-	}
-	return decodeLegacyCredential([]byte(raw))
+type envSourceFlag struct {
+	enabled bool
+	varName string
 }
 
-// The standard flag package stops at the first positional argument. Auth
+func (e *envSourceFlag) IsBoolFlag() bool { return true }
+
+func (e *envSourceFlag) String() string { return e.varName }
+
+func (e *envSourceFlag) Set(s string) error {
+	if s == "" {
+		return errors.New("environment variable name cannot be empty")
+	}
+	if b, err := strconv.ParseBool(s); err == nil {
+		e.enabled = b
+		if b && e.varName == "" {
+			e.varName = "PROXY_AUTH"
+		}
+		return nil
+	}
+	e.enabled = true
+	e.varName = s
+	return nil
+}
+
+type credentialInputOptions struct {
+	file          string
+	env           envSourceFlag
+	stdin         bool
+	user          string
+	passwordStdin bool
+	codeFile      string
+	saved         bool
+}
+
+func (o credentialInputOptions) hasSource() bool {
+	return o.file != "" || o.env.enabled || o.stdin || o.user != "" || o.passwordStdin || o.saved
+}
+
+func (o credentialInputOptions) sourceCount() int {
+	n := 0
+	if o.file != "" {
+		n++
+	}
+	if o.env.enabled {
+		n++
+	}
+	if o.stdin {
+		n++
+	}
+	if o.user != "" || o.passwordStdin {
+		n++
+	}
+	if o.saved {
+		n++
+	}
+	return n
+}
+
+func importTokenString(scope, raw, codeFile, prompt string, in io.Reader, stderr io.Writer) ([]byte, error) {
+	data, err := parseToken(raw)
+	if err != nil {
+		return nil, err
+	}
+	code, err := unlockCodePrompt(codeFile, prompt, in, stderr, false)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(code)
+	key := tokenKey(code, data[:saltSize])
+	defer clear(key)
+	plain, err := decryptToken(scope, data, key)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePlainCredential(plain); err != nil {
+		clear(plain)
+		return nil, err
+	}
+	return plain, nil
+}
+
+func decodeSourceText(scope, raw string, allowRawColon bool, codeFile, prompt string, in io.Reader, stderr io.Writer) ([]byte, error) {
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
+	if strings.TrimSpace(trimmed) == "" {
+		return nil, errors.New("credential is empty")
+	}
+	if strings.HasPrefix(strings.TrimSpace(trimmed), tokenPrefix) {
+		return importTokenString(scope, strings.TrimSpace(trimmed), codeFile, prompt, in, stderr)
+	}
+	if strings.HasPrefix(strings.TrimSpace(trimmed), localPrefix) {
+		return nil, errors.New("local config credentials cannot be imported directly; use an sf1: key or export/import")
+	}
+	if allowRawColon && strings.Contains(trimmed, ":") {
+		plain := []byte(trimmed)
+		if err := validatePlainCredential(plain); err != nil {
+			clear(plain)
+			return nil, err
+		}
+		return plain, nil
+	}
+	plain, err := decodeLegacyCredential([]byte(strings.TrimSpace(trimmed)))
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePlainCredential(plain); err != nil {
+		clear(plain)
+		return nil, err
+	}
+	return plain, nil
+}
+
+func resolveInputCredential(p endpoint, src credentialInputOptions, forGen bool, in io.Reader, stderr io.Writer) ([]byte, error) {
+	if src.sourceCount() > 1 {
+		return nil, errors.New("specify only one credential source (--file, --env, --stdin, --user/--password-stdin, or --saved)")
+	}
+	if !forGen && src.codeFile != "" && (src.user != "" || src.passwordStdin || src.saved) {
+		return nil, errors.New("--code-file cannot be combined with --user or --password-stdin")
+	}
+	scope := p.scope()
+	srcPrompt := "Passphrase (at least 8 characters): "
+	srcCodeFile := src.codeFile
+	if forGen {
+		// In --gen mode, --code-file supplies the passphrase for the newly generated key.
+		srcCodeFile = ""
+		srcPrompt = "Source key passphrase: "
+	}
+	switch {
+	case src.saved:
+		plain, err := p.credentialBytes(false)
+		if err != nil {
+			return nil, err
+		}
+		if plain == nil {
+			return nil, errors.New("proxy has no saved key; omit --saved or run ssh-ferry key NAME first")
+		}
+		return plain, nil
+	case src.file != "":
+		path, err := expand(src.file)
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		raw := string(data)
+		clear(data)
+		return decodeSourceText(scope, raw, true, srcCodeFile, srcPrompt, in, stderr)
+	case src.env.enabled:
+		varName := cmp.Or(src.env.varName, "PROXY_AUTH")
+		raw := os.Getenv(varName)
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("set %s to import", varName)
+		}
+		return decodeSourceText(scope, raw, true, srcCodeFile, srcPrompt, in, stderr)
+	case src.stdin:
+		b, err := readSecret(in, stderr, true, "")
+		if err != nil {
+			return nil, err
+		}
+		raw := string(b)
+		clear(b)
+		return decodeSourceText(scope, raw, true, srcCodeFile, srcPrompt, in, stderr)
+	case src.user != "" || src.passwordStdin:
+		username := []byte(src.user)
+		if len(username) == 0 {
+			fmt.Fprintf(stderr, "Proxy %s\n", scope)
+			var err error
+			username, err = readSecret(in, stderr, false, "Proxy username (hidden): ")
+			if err != nil {
+				return nil, err
+			}
+		}
+		defer clear(username)
+		return readAccount(username, in, stderr, src.passwordStdin)
+	default:
+		fmt.Fprintf(stderr, "Proxy %s\n", scope)
+		prompt := "Key (sf1:...) or proxy username (hidden): "
+		if forGen {
+			prompt = "Proxy username (hidden): "
+		}
+		first, err := readSecret(in, stderr, false, prompt)
+		if err != nil {
+			return nil, err
+		}
+		if !forGen {
+			trimmed := strings.TrimSpace(string(first))
+			if strings.HasPrefix(trimmed, tokenPrefix) {
+				clear(first)
+				return importTokenString(scope, trimmed, src.codeFile, srcPrompt, in, stderr)
+			}
+		}
+		defer clear(first)
+		return readAccount(first, in, stderr, false)
+	}
+}
+
+// The standard flag package stops at the first positional argument. Management
 // commands read more naturally with flags both before and after NAME, so
-// collect flags first while preserving user order for diagnostics.
+// collect flags first while preserving positional arguments in order.
 func splitInterspersedFlags(args []string, valueFlags map[string]bool) (flags, positional []string) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -311,57 +509,72 @@ func splitInterspersedFlags(args []string, valueFlags map[string]bool) (flags, p
 	return flags, positional
 }
 
-func runAuth(args []string, in io.Reader, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry auth set [--user USER] [--password-stdin] NAME\n       ssh-ferry auth import NAME FILE | --from-env | --token-stdin\n       ssh-ferry auth remove NAME"
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stderr, usage)
-		return nil
-	}
-	action := args[0]
-	if action != "set" && action != "import" && action != "remove" {
-		return errors.New(usage)
-	}
-	fs := flag.NewFlagSet("auth "+action, flag.ContinueOnError)
+func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
+	const usage = "Usage: ssh-ferry key [options] NAME [FILE]\n       ssh-ferry key --gen [options] [NAME | URL]"
+	fs := flag.NewFlagSet("key", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
+	fs.Usage = func() { fmt.Fprintln(stderr, keyHelp) }
 	cfg := fs.String("config", "", "config.json path")
-	user := fs.String("user", "", "proxy username")
-	pipe := fs.Bool("password-stdin", false, "read the proxy password from stdin")
-	fromEnv := fs.Bool("from-env", false, "import the legacy PROXY_AUTH environment credential")
-	tokenStdin := fs.Bool("token-stdin", false, "read a token or legacy credential from stdin")
-	codeFile := fs.String("code-file", "", "read the token passphrase from a private file")
-	flagArgs, pos := splitInterspersedFlags(args[1:], map[string]bool{"config": true, "user": true, "code-file": true})
+	var src credentialInputOptions
+	fs.StringVar(&src.file, "f", "", "read key or credential from FILE")
+	fs.StringVar(&src.file, "file", "", "read key or credential from FILE")
+	fs.Var(&src.env, "env", "read credential from environment variable (default PROXY_AUTH)")
+	fs.Var(&src.env, "from-env", "read credential from environment variable (default PROXY_AUTH)")
+	fs.BoolVar(&src.stdin, "stdin", false, "read key or credential from stdin")
+	fs.StringVar(&src.user, "user", "", "proxy username")
+	fs.BoolVar(&src.passwordStdin, "password-stdin", false, "read proxy password from stdin")
+	fs.StringVar(&src.codeFile, "code-file", "", "read passphrase from a private 0600 file")
+	fs.BoolVar(&src.saved, "saved", false, "reuse the node's saved credential when generating")
+	clearKey := fs.Bool("clear", false, "remove the saved key for NAME")
+	gen := fs.Bool("gen", false, "generate a portable sf1 key for someone else")
+	genShort := fs.Bool("g", false, "alias for --gen")
+	output := fs.String("o", "", "write generated key to a private 0600 file")
+	outputLong := fs.String("output", "", "write generated key to a private 0600 file")
+	force := fs.Bool("force", false, "overwrite an existing key file")
+	serverName := fs.String("server-name", "", "TLS certificate name / SNI when generating for a URL")
+
+	valueFlags := map[string]bool{
+		"config": true, "f": true, "file": true, "user": true,
+		"code-file": true, "o": true, "output": true, "server-name": true,
+	}
+	flagArgs, pos := splitInterspersedFlags(args, valueFlags)
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	switch action {
-	case "set":
-		if len(pos) != 1 || *fromEnv || *tokenStdin || *codeFile != "" {
+	generate := *gen || *genShort
+	outFile := cmp.Or(*output, *outputLong)
+	if *output != "" && *outputLong != "" && *output != *outputLong {
+		return errors.New("specify only one of -o or --output")
+	}
+	if generate {
+		if *clearKey || len(pos) > 1 || (*force && outFile == "") {
 			return errors.New(usage)
 		}
-	case "remove":
-		if len(pos) != 1 || *user != "" || *pipe || *fromEnv || *tokenStdin || *codeFile != "" {
+		var target string
+		if len(pos) == 1 {
+			target = pos[0]
+		}
+		return generateKey(target, *cfg, *serverName, outFile, *force, src, in, out, stderr)
+	}
+	if src.saved || outFile != "" || *force || *serverName != "" {
+		return errors.New("--saved, -o/--output, --force and --server-name require --gen")
+	}
+	if *clearKey {
+		if len(pos) != 1 || src.hasSource() || src.codeFile != "" {
 			return errors.New(usage)
 		}
-	case "import":
-		if len(pos) < 1 || len(pos) > 2 || *user != "" || *pipe {
+	} else {
+		if len(pos) < 1 || len(pos) > 2 {
 			return errors.New(usage)
-		}
-		sources := 0
-		if *fromEnv {
-			sources++
-		}
-		if *tokenStdin {
-			sources++
 		}
 		if len(pos) == 2 {
-			sources++
-		}
-		if sources != 1 {
-			return errors.New(usage)
+			if src.hasSource() {
+				return errors.New(usage)
+			}
+			src.file = pos[1]
 		}
 	}
 	name := pos[0]
@@ -376,50 +589,7 @@ func runAuth(args []string, in io.Reader, stderr io.Writer) error {
 	if p.protocol == "ssh" {
 		return errors.New("SSH jumps use a private key or SSH agent")
 	}
-	var plain []byte
-	switch action {
-	case "set":
-		username := []byte(*user)
-		if len(username) == 0 && !*pipe {
-			fmt.Fprintf(stderr, "Proxy %s\n", p.scope())
-			username, err = readSecret(in, stderr, false, "Proxy username (hidden): ")
-			if err != nil {
-				return err
-			}
-		}
-		defer clear(username)
-		plain, err = readAccount(username, in, stderr, *pipe)
-	case "import":
-		var raw string
-		switch {
-		case *fromEnv:
-			raw = strings.TrimSpace(environmentAuth())
-			if raw == "" {
-				return errors.New("set PROXY_AUTH to import")
-			}
-		case *tokenStdin:
-			b, readErr := readSecret(in, stderr, true, "")
-			if readErr != nil {
-				return readErr
-			}
-			raw = string(b)
-			clear(b)
-		default:
-			file, expandErr := expand(pos[1])
-			if expandErr != nil {
-				return expandErr
-			}
-			data, readErr := os.ReadFile(file)
-			if readErr != nil {
-				return readErr
-			}
-			raw = strings.TrimSpace(string(data))
-		}
-		if raw == "" {
-			return errors.New("credential is empty")
-		}
-		plain, err = importCredential(p, raw, *codeFile, in, stderr)
-	case "remove":
+	if *clearKey {
 		spec.ProxyAuth = ""
 		f.Proxies[name] = spec
 		if profile, profileErr := profilePath(p.scope()); profileErr == nil {
@@ -430,17 +600,17 @@ func runAuth(args []string, in io.Reader, stderr io.Writer) error {
 		if err := saveConfig(path, f); err != nil {
 			return err
 		}
-		fmt.Fprintf(stderr, "Cleared credential for %q\n", name)
+		fmt.Fprintf(stderr, "Cleared key for %q\n", name)
 		return nil
 	}
+	plain, err := resolveInputCredential(p, src, false, in, stderr)
 	if err != nil {
 		return err
 	}
+	defer clear(plain)
 	if err := validatePlainCredential(plain); err != nil {
-		clear(plain)
 		return err
 	}
-	defer clear(plain)
 	token, err := sealLocal(p.scope(), plain)
 	if err != nil {
 		return err
@@ -450,14 +620,66 @@ func runAuth(args []string, in io.Reader, stderr io.Writer) error {
 	if err := saveConfig(path, f); err != nil {
 		return err
 	}
-	if action == "import" {
-		fmt.Fprintf(stderr, "Updated credential for %q\n", name)
-		if *fromEnv {
-			fmt.Fprintln(stderr, "Imported PROXY_AUTH; you can now unset PROXY_AUTH.")
-		}
-	} else {
-		fmt.Fprintf(stderr, "Updated credential for %q\n", name)
+	fmt.Fprintf(stderr, "Updated key for %q\n", name)
+	if src.env.enabled {
+		fmt.Fprintf(stderr, "Imported from %s; you can now unset %s.\n", cmp.Or(src.env.varName, "PROXY_AUTH"), cmp.Or(src.env.varName, "PROXY_AUTH"))
 	}
+	return nil
+}
+
+func generateKey(target, cfgPath, serverName, outFile string, force bool, src credentialInputOptions, in io.Reader, out, stderr io.Writer) error {
+	var f fileConfig
+	if err := readConfig(cmp.Or(cfgPath, os.Getenv("SSH_PROXY_CONFIG")), &f); err != nil {
+		return err
+	}
+	key, _ := f.proxyChoice(target)
+	spec := f.proxySpec(key)
+	if serverName != "" {
+		spec.ServerName = serverName
+	}
+	p, err := parseEndpoint(spec, "")
+	if err != nil {
+		return err
+	}
+	if p.protocol == "ssh" {
+		return errors.New("SSH jumps do not use proxy passwords")
+	}
+	plain, err := resolveInputCredential(p, src, true, in, stderr)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	if err := validatePlainCredential(plain); err != nil {
+		return err
+	}
+	code, err := unlockCode(src.codeFile, in, stderr, true)
+	if err != nil {
+		return err
+	}
+	defer clear(code)
+	token, err := makeToken(p.scope(), plain, code)
+	if err != nil {
+		return err
+	}
+	if outFile == "" {
+		_, err = fmt.Fprintln(out, token)
+		return err
+	}
+	path, err := expand(outFile)
+	if err != nil {
+		return err
+	}
+	if !force {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("key file already exists: %s (use --force to overwrite)", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := writePrivate(path, []byte(token+"\n"), force); err != nil {
+		return err
+	}
+	fmt.Fprintf(stderr, "Saved key to %s\n", path)
 	return nil
 }
 

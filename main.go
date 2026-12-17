@@ -2,12 +2,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"runtime"
 	"strconv"
@@ -54,9 +54,11 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 			proxyCheck = true
 			args = args[1:]
 		case "auth":
-			return runAuth(args[1:], in, stderr)
+			return errors.New("auth has been replaced by 'ssh-ferry key'; run 'ssh-ferry help key'")
 		case "token":
-			return issueToken(args[1:], in, out, stderr)
+			return errors.New("token has been replaced by 'ssh-ferry key --gen'; run 'ssh-ferry help key'")
+		case "key":
+			return keyCommand(args[1:], in, out, stderr)
 		case "setup":
 			return setupCommand(args[1:], in, stderr)
 		case "list":
@@ -64,7 +66,11 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		case "status":
 			return statusCommand(args[1:], out, stderr)
 		case "add":
-			return addCommand(args[1:], stderr)
+			return addCommand(args[1:], in, stderr)
+		case "set":
+			return setCommand(args[1:], stderr)
+		case "use":
+			return useCommand(args[1:], stderr)
 		case "rm":
 			return removeProxy(args[1:], stderr)
 		case "rename":
@@ -94,7 +100,15 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "ssh-ferry [选项] HOST PORT [代理]    查看示例请运行 ssh-ferry help")
+		printedVerbose := false
 		fs.VisitAll(func(f *flag.Flag) {
+			if f.Name == "v" || f.Name == "vv" || f.Name == "vvv" {
+				if !printedVerbose {
+					printedVerbose = true
+					fmt.Fprintf(fs.Output(), "  %-26s %s\n", "-v, -vv, -vvv", f.Usage)
+				}
+				return
+			}
 			name := "--" + f.Name
 			if _, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok {
 				name += " VALUE"
@@ -107,17 +121,30 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	fs.StringVar(&o.userAgent, "user-agent", "", "仅本次 HTTP CONNECT 使用的 User-Agent")
 	fs.StringVar(&o.protocol, "protocol", "", "https、http2、http3、ferry、socks5、socks5h 或 ssh")
 	fs.StringVar(&o.directTimeout, "direct-timeout", "", "自动直连预算（默认 "+defaultDirectTimeout.String()+"）")
-	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "强制直连或代理建连超时（默认 10s）")
+	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "强制直连、代理建连或远端首包超时（默认 10s）")
 	fs.StringVar(&o.delay, "fallback-delay", "", "ferry 模式下 TLS 加入竞速的延迟（默认 200ms）")
+	fs.StringVar(&o.idleTimeout, "idle-timeout", "", "会话无数据超时自动断开（默认 0 关闭，如 2m）")
 	fs.StringVar(&o.cache, "cache", "", "safe（默认）、adaptive 或 off")
 	noCache := fs.Bool("no-cache", false, "本次连接绕过缓存")
 	check := fs.Bool("check", false, "按当前策略测试连接后关闭")
 	preconnect := fs.Bool("preconnect", true, "允许提前代理握手，用 --preconnect=false 关闭")
-	debug := fs.Bool("debug", false, "在 stderr 显示选路与耗时")
+	var verboseCount int
+	var verboseSet bool
+	fs.Var(verboseFlag{count: &verboseCount, delta: 1, set: &verboseSet}, "v", "在 stderr 输出分级选路与调试信息（-v/-vv/-vvv）")
+	fs.Var(verboseFlag{count: &verboseCount, delta: 2, set: &verboseSet}, "vv", "在 stderr 输出二级调试信息")
+	fs.Var(verboseFlag{count: &verboseCount, delta: 3, set: &verboseSet}, "vvv", "在 stderr 输出三级调试信息")
 	showVersion := fs.Bool("version", false, "显示版本和平台")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
+		}
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if a == "--debug" || a == "-debug" || strings.HasPrefix(a, "--debug=") || strings.HasPrefix(a, "-debug=") {
+				return errors.New("--debug has been removed; use -v, -vv or -vvv")
+			}
 		}
 		return err
 	}
@@ -148,10 +175,10 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 		if f.Name == "preconnect" {
 			o.preconnect = preconnect
 		}
-		if f.Name == "debug" {
-			o.debug = debug
-		}
 	})
+	if verboseSet {
+		o.verbose = &verboseCount
+	}
 	if *noCache || *check {
 		o.cache = "off"
 	}
@@ -159,23 +186,28 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	logger := log.New(io.Discard, "[ssh-ferry] ", 0)
-	if cfg.debug {
-		logger.SetOutput(stderr)
-	}
+	logger := newTraceLogger(cfg.verbose, stderr)
 	start := time.Now()
 	conn, via, err := cfg.connect(context.Background(), target, logger)
 	if err != nil {
+		logger.logf(1, "connect failed target=%s mode=%s via=%s elapsed=%s err=%v", target, cfg.mode, cmp.Or(via, cfg.mode), time.Since(start).Round(time.Microsecond), err)
 		return err
 	}
 	defer conn.Close()
 	if proxyCheck {
 		fmt.Fprintf(stderr, "[ssh-ferry] tunnel ready proxy=%s target=%s via=%s elapsed=%s\n", cfg.proxy.addr, target, via, time.Since(start).Round(time.Microsecond))
-	} else if *check || cfg.debug {
+	} else if *check || cfg.verbose >= 1 {
 		fmt.Fprintf(stderr, "[ssh-ferry] ready target=%s via=%s elapsed=%s\n", target, via, time.Since(start).Round(time.Microsecond))
 	}
 	if *check {
 		return nil
 	}
-	return relay(conn, in, out)
+	return relaySession(conn, in, out, relayOptions{
+		target:         target,
+		via:            via,
+		firstByteLimit: cfg.connectTimeout,
+		idleTimeout:    cfg.idleTimeout,
+		drainTimeout:   min(cfg.connectTimeout, 5*time.Second),
+		logger:         logger,
+	})
 }

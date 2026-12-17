@@ -140,7 +140,7 @@ func TestCONNECT(t *testing.T) {
 			var out, stderr bytes.Buffer
 			body := bytes.Repeat([]byte{1, 0, 3, 128, 9, 255}, 256<<10)
 			n := p.requests.Load()
-			err := run([]string{"--mode", "proxy", "--debug", "--fallback-delay", "1s", "private.invalid", "2222", test.protocol + "://" + p.addr}, bytes.NewReader(body), &out, &stderr)
+			err := run([]string{"--mode", "proxy", "-vv", "--fallback-delay", "1s", "private.invalid", "2222", test.protocol + "://" + p.addr}, bytes.NewReader(body), &out, &stderr)
 			if err != nil {
 				t.Fatalf("%v, %s", err, stderr.String())
 			}
@@ -192,7 +192,7 @@ func TestDirectBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.directTimeout = -time.Second
-	conn, via, err := c.connect(t.Context(), "10.1.2.3:22", log.New(io.Discard, "", 0))
+	conn, via, err := c.connect(t.Context(), "10.1.2.3:22", traceLogger{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestCertificateRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.proxy.ServerName = "wrong.invalid"
-		_, _, err = c.connect(t.Context(), "private.invalid:22", log.New(io.Discard, "", 0))
+		_, _, err = c.connect(t.Context(), "private.invalid:22", traceLogger{})
 		if !certificateError(err) || p.requests.Load() != 0 {
 			t.Fatalf("%s certificate check: %v", proto, err)
 		}
@@ -243,7 +243,7 @@ func TestConnectTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = c.connect(context.Background(), "remote.test:22", log.New(io.Discard, "", 0))
+		_, _, err = c.connect(context.Background(), "remote.test:22", traceLogger{})
 		if err == nil || time.Since(start) > 2*time.Second {
 			t.Fatal(proto, err)
 		}
@@ -253,7 +253,7 @@ func TestConnectTimeout(t *testing.T) {
 func BenchmarkCONNECT(b *testing.B) {
 	isolated(b)
 	p := startProxy(b, "private.invalid:22", true, 200)
-	logger := log.New(io.Discard, "", 0)
+	logger := traceLogger{}
 	for _, proto := range []string{"https", "h2", "http3"} {
 		b.Run(proto, func(b *testing.B) {
 			c, err := loadConfig(options{mode: "proxy"}, proto+"://"+p.addr)
@@ -332,7 +332,7 @@ func TestPreconnect(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		before := p.requests.Load()
-		_, warm := c.preconnectAfter(ctx, 0)
+		_, warm := c.preconnectAfter(ctx, 0, traceLogger{})
 		ready := make(chan handshakeResult, 1)
 		select {
 		case r := <-warm:
@@ -346,7 +346,7 @@ func TestPreconnect(t *testing.T) {
 		if p.requests.Load() != before {
 			t.Fatal("speculative CONNECT")
 		}
-		conn, via, err := c.connectHTTP(ctx, "test.invalid:22", log.New(io.Discard, "", 0), ready)
+		conn, via, err := c.connectHTTP(ctx, "test.invalid:22", traceLogger{}, ready)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -381,7 +381,7 @@ func TestStalledProxyHandshake(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			start := time.Now()
-			tr, err := handshake(ctx, cfg, proto, []string{first, p.addr})
+			tr, err := handshake(ctx, cfg, proto, []string{first, p.addr}, traceLogger{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -392,5 +392,72 @@ func TestStalledProxyHandshake(t *testing.T) {
 				t.Fatal(elapsed, tr.protocol)
 			}
 		})
+	}
+}
+
+func TestVerboseLevelsAndSanitization(t *testing.T) {
+	isolated(t)
+	p := startProxy(t, "remote.test:22", false, 200)
+	encoded := base64.StdEncoding.EncodeToString([]byte(testAuth))
+	assertClean := func(t *testing.T, s string) {
+		t.Helper()
+		for _, secret := range []string{testAuth, "dummy", "unit test", encoded, tokenPrefix, localPrefix} {
+			if strings.Contains(s, secret) {
+				t.Fatalf("verbose log leaked %q:\n%s", secret, s)
+			}
+		}
+	}
+
+	// Level 1 (-v) and --v: route summary, no level 2/3 details.
+	for _, flag := range []string{"-v", "--v"} {
+		var out, stderr bytes.Buffer
+		err := run([]string{flag, "--mode", "proxy", "--fallback-delay", "5ms", "remote.test", "22", "ferry://" + p.addr}, strings.NewReader(""), &out, &stderr)
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", flag, err, stderr.String())
+		}
+		logs := stderr.String()
+		assertClean(t, logs)
+		for _, want := range []string{"target=remote.test:22", "mode=proxy", "protocol=h2", "ready target=remote.test:22 via=h2"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("%s missing %q:\n%s", flag, want, logs)
+			}
+		}
+		if strings.Contains(logs, "ferry race") || strings.Contains(logs, "relay started") {
+			t.Fatalf("%s emitted higher-level trace:\n%s", flag, logs)
+		}
+	}
+
+	// Level 2 (-vv and stacked -v -v): config, dns, ferry fallback, tls/alpn, http CONNECT.
+	for _, flags := range [][]string{{"-vv"}, {"--vv"}, {"-v", "-v"}} {
+		var out, stderr bytes.Buffer
+		args := append(append([]string{}, flags...), "--check", "--fallback-delay", "5ms", "remote.test", "22", "ferry://"+p.addr)
+		if err := run(args, nil, &out, &stderr); err != nil {
+			t.Fatalf("%v: %v\n%s", flags, err, stderr.String())
+		}
+		logs := stderr.String()
+		assertClean(t, logs)
+		for _, want := range []string{"config=", "ferry race start=h3", "ferry fallback start=tls", "tls addr=", "alpn=\"h2\"", "http CONNECT target=remote.test:22", "status=200"} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("%v missing %q:\n%s", flags, want, logs)
+			}
+		}
+		if strings.Contains(logs, "dial[") || strings.Contains(logs, "relay started") {
+			t.Fatalf("%v emitted level-3 trace:\n%s", flags, logs)
+		}
+	}
+
+	// Level 3 (-vvv): per-address dial and relay byte counters.
+	addr, _ := localEcho(t, "127.0.0.1")
+	host, port, _ := net.SplitHostPort(addr)
+	var out, stderr bytes.Buffer
+	if err := run([]string{"-vvv", host, port}, strings.NewReader("hello"), &out, &stderr); err != nil {
+		t.Fatalf("-vvv direct: %v\n%s", err, stderr.String())
+	}
+	logs := stderr.String()
+	assertClean(t, logs)
+	for _, want := range []string{"config=", "dns host=", "relay started", "relay finished upload_bytes=5"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("-vvv missing %q:\n%s", want, logs)
+		}
 	}
 }

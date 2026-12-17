@@ -1,0 +1,238 @@
+package main
+
+import (
+	"bytes"
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+func TestFirstByteTimeoutWhenTargetHangs(t *testing.T) {
+	isolated(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		<-release
+	}))
+	defer srv.Close()
+	t.Setenv("SSL_CERT_FILE", writeFile(t, "ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	var out, stderr bytes.Buffer
+	start := time.Now()
+	err := run([]string{"-v", "--mode", "proxy", "--connect-timeout", "100ms", "internal.invalid", "22", "https://" + srv.Listener.Addr().String()}, pr, &out, &stderr)
+	if err == nil || time.Since(start) > 2*time.Second || !strings.Contains(err.Error(), "did not respond within 100ms") {
+		t.Fatalf("expected first-byte hang disconnect, got err=%v elapsed=%s stderr=%s", err, time.Since(start), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[ssh-ferry] disconnected") || !strings.Contains(stderr.String(), "via=https") {
+		t.Fatalf("missing disconnect log: %s", stderr.String())
+	}
+}
+
+func TestHalfCloseDrainTimeoutWhenPeerHangs(t *testing.T) {
+	isolated(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.WriteString(c, testBanner)
+				<-release
+			}()
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(l.Addr().String())
+	var out, stderr bytes.Buffer
+	start := time.Now()
+	err = run([]string{"-v", "--mode", "direct", "--connect-timeout", "100ms", host, port}, strings.NewReader("bye"), &out, &stderr)
+	if err == nil || time.Since(start) > 2*time.Second || !strings.Contains(err.Error(), "did not close after local EOF") {
+		t.Fatalf("expected half-close drain timeout, got err=%v elapsed=%s stderr=%s", err, time.Since(start), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[ssh-ferry] disconnected") || !strings.Contains(stderr.String(), "download_bytes=14") {
+		t.Fatalf("missing disconnect byte stats: %s", stderr.String())
+	}
+}
+
+func TestIdleTimeoutDisconnectsStalledSession(t *testing.T) {
+	isolated(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.WriteString(c, testBanner)
+				<-release
+			}()
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(l.Addr().String())
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	var out, stderr bytes.Buffer
+	start := time.Now()
+	err = run([]string{"-v", "--mode", "direct", "--connect-timeout", "2s", "--idle-timeout", "100ms", host, port}, pr, &out, &stderr)
+	if err == nil || time.Since(start) > 2*time.Second || !strings.Contains(err.Error(), "idle for 100ms") {
+		t.Fatalf("expected idle timeout disconnect, got err=%v elapsed=%s stderr=%s", err, time.Since(start), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[ssh-ferry] disconnected") || !strings.Contains(stderr.String(), "download_bytes=14") {
+		t.Fatalf("missing idle disconnect log: %s", stderr.String())
+	}
+}
+
+func TestConnectFailureStagesAndLogs(t *testing.T) {
+	isolated(t)
+	// 1. Proxy accepts TLS handshake, then stalls on CONNECT waiting for target.
+	p := startProxy(t, "remote.test:22", false, 0)
+	var stderr bytes.Buffer
+	err := run([]string{"-v", "--mode", "proxy", "--connect-timeout", "100ms", "remote.test", "22", "https://" + p.addr}, nil, io.Discard, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "timed out waiting for proxy") || !strings.Contains(stderr.String(), "connect failed") {
+		t.Fatalf("unexpected HTTP CONNECT hang error/log: err=%v stderr=%s", err, stderr.String())
+	}
+
+	// 2. SOCKS5 proxy accepts TCP, then stalls during handshake.
+	socks := startSocksServer(t, socksTestServerConfig{stall: true})
+	stderr.Reset()
+	err = run([]string{"-v", "--mode", "proxy", "--connect-timeout", "100ms", "remote.test", "22", "socks5h://" + socks.addr}, nil, io.Discard, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "SOCKS5 proxy handshake") || !strings.Contains(stderr.String(), "connect failed") {
+		t.Fatalf("unexpected SOCKS5 stall error/log: err=%v stderr=%s", err, stderr.String())
+	}
+}
+
+func TestSSHJumpKeepAliveDisconnectsHungJump(t *testing.T) {
+	isolated(t)
+	origInterval, origTimeout := sshKeepAliveInterval, sshKeepAliveTimeout
+	sshKeepAliveInterval = 40 * time.Millisecond
+	sshKeepAliveTimeout = 40 * time.Millisecond
+	t.Cleanup(func() {
+		sshKeepAliveInterval = origInterval
+		sshKeepAliveTimeout = origTimeout
+	})
+
+	userKey, user := testKey(t)
+	_, host := testKey(t)
+	block, err := ssh.MarshalPrivateKey(userKey, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := writeFile(t, "identity", pem.EncodeToMemory(block))
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	addr := l.Addr().String()
+	hosts := writeFile(t, "known_hosts", []byte(knownhosts.Line([]string{addr}, host.PublicKey())+"\n"))
+
+	cfg := &ssh.ServerConfig{PublicKeyCallback: func(m ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+		if m.User() == "ferry" && bytes.Equal(k.Marshal(), user.PublicKey().Marshal()) {
+			return nil, nil
+		}
+		return nil, io.EOF
+	}}
+	cfg.AddHostKey(host)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	go func() {
+		for {
+			raw, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer raw.Close()
+				cc, chans, reqs, err := ssh.NewServerConn(raw, cfg)
+				if err != nil {
+					return
+				}
+				defer cc.Close()
+				go func() {
+					// Intentionally stall global keepalive@openssh.com requests without replying.
+					for range reqs {
+						<-release
+						return
+					}
+				}()
+				ch := <-chans
+				if ch == nil {
+					return
+				}
+				channel, _, err := ch.Accept()
+				if err != nil {
+					return
+				}
+				defer channel.Close()
+				io.WriteString(channel, testBanner)
+				<-release
+			}()
+		}
+	}()
+
+	p, err := parseEndpoint(proxySpec{URL: "ssh://ferry@" + addr, IdentityFile: keyPath, KnownHosts: hosts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	logger := newTraceLogger(1, &stderr)
+	c := config{mode: "proxy", proxy: p, connectTimeout: 2 * time.Second}
+	conn, via, err := c.connect(t.Context(), "internal.invalid:22", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	start := time.Now()
+	err = relaySession(conn, pr, io.Discard, relayOptions{
+		target:         "internal.invalid:22",
+		via:            via,
+		firstByteLimit: 2 * time.Second,
+		drainTimeout:   2 * time.Second,
+		logger:         logger,
+	})
+	if err == nil || time.Since(start) > 2*time.Second || !strings.Contains(err.Error(), "did not respond to keepalive") {
+		t.Fatalf("expected SSH jump keepalive timeout, got err=%v elapsed=%s stderr=%s", err, time.Since(start), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[ssh-ferry] disconnected") {
+		t.Fatalf("missing keepalive disconnect log: %s", stderr.String())
+	}
+}

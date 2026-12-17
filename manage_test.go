@@ -108,3 +108,68 @@ func TestRenameProxy(t *testing.T) {
 		t.Fatal("failed rename modified config")
 	}
 }
+
+func TestSetAndUseCommands(t *testing.T) {
+	exampleNodes(t)
+	path, _ := configPath("")
+	if err := run([]string{"key", "beta", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	// Switching protocol within the HTTP family preserves credentials.
+	if err := run([]string{"set", "beta", "--protocol", "ferry", "--server-name", "beta.example.com"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	var f fileConfig
+	if err := readConfig(path, &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.Proxies["beta"].URL != "ferry://beta.example.com" || f.Proxies["beta"].ServerName != "beta.example.com" || !strings.HasPrefix(f.Proxies["beta"].ProxyAuth, localPrefix) {
+		t.Fatal("set within family failed or lost key", f.Proxies["beta"])
+	}
+	// Clearing SNI via empty string works.
+	if err := run([]string{"set", "--server-name", "", "beta"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	f = fileConfig{}
+	if err := readConfig(path, &f); err != nil || f.Proxies["beta"].ServerName != "" {
+		t.Fatal("failed to clear server_name", f.Proxies["beta"])
+	}
+	// Changing protocol family clears saved key and informs user.
+	stderr.Reset()
+	if err := run([]string{"set", "beta", "--protocol", "socks5h"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	f = fileConfig{}
+	if err := readConfig(path, &f); err != nil || f.Proxies["beta"].ProxyAuth != "" || !strings.Contains(stderr.String(), "ssh-ferry key beta") {
+		t.Fatal("protocol family change did not clear key", f.Proxies["beta"], stderr.String())
+	}
+	// Use command and --name update DefaultProxy/PreviousProxy.
+	if err := run([]string{"use", "beta"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"set", "beta", "--name", "beta2", "--require-auth=false"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	f = fileConfig{}
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "beta2" || f.PreviousProxy != "alpha" || f.Proxies["beta2"].RequireAuth {
+		t.Fatal("set --name failed", f)
+	}
+	if err := run([]string{"use", "-"}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	f = fileConfig{}
+	if err := readConfig(path, &f); err != nil || f.DefaultProxy != "alpha" || f.PreviousProxy != "beta2" {
+		t.Fatal("use - failed", f)
+	}
+	for _, bad := range [][]string{
+		{"set", "alpha"},
+		{"set", "missing", "--protocol", "ferry"},
+		{"set", "alpha", "--url", "https://a.example", "--protocol", "ferry"},
+		{"set", "alpha", "--name", "beta2"},
+	} {
+		if err := run(bad, nil, io.Discard, io.Discard); err == nil {
+			t.Fatalf("accepted invalid set %v", bad)
+		}
+	}
+}

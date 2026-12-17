@@ -7,7 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 )
 
 type proxyRow struct {
@@ -101,7 +104,7 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 		fmt.Fprintf(out, "Effective %q  %s (%s)\n", c.proxyName, status["url"], c.proxySource)
 		fmt.Fprintf(out, "Credential %s (%s)\n", status["credential"], status["credential_source"])
 		if status["credential"] == "legacy" {
-			fmt.Fprintf(out, "检测到旧格式凭据，运行 ssh-ferry auth set %s 或 ssh-ferry auth import %s 更新。\n", c.proxyName, c.proxyName)
+			fmt.Fprintf(out, "检测到旧格式凭据，运行 ssh-ferry key %s 更新。\n", c.proxyName)
 		}
 	}
 	if c.mode != "direct" && c.proxyName == "" {
@@ -161,8 +164,8 @@ func statusCommand(args []string, out, stderr io.Writer) error {
 	return showStatus(out, path, f, *asJSON)
 }
 
-func addCommand(args []string, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry add [--config PATH] [--server-name NAME] [--identity-file PATH] [--known-hosts PATH] NAME URL"
+func addCommand(args []string, in io.Reader, stderr io.Writer) error {
+	const usage = "usage: ssh-ferry add [--config PATH] [--server-name NAME] [--identity-file PATH] [--known-hosts PATH] [--require-auth] [--use] [-f FILE | --env | --stdin | --user USER] NAME URL"
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
@@ -170,16 +173,39 @@ func addCommand(args []string, stderr io.Writer) error {
 	server := fs.String("server-name", "", "TLS certificate name / SNI")
 	identity := fs.String("identity-file", "", "SSH jump private key file")
 	hosts := fs.String("known-hosts", "", "SSH jump known_hosts file")
-	if err := fs.Parse(args); err != nil {
+	requireAuth := fs.Bool("require-auth", false, "require proxy authentication")
+	use := fs.Bool("use", false, "set the added proxy as default")
+	var src credentialInputOptions
+	fs.StringVar(&src.file, "f", "", "import key or credential from FILE")
+	fs.StringVar(&src.file, "file", "", "import key or credential from FILE")
+	fs.Var(&src.env, "env", "import credential from environment variable (default PROXY_AUTH)")
+	fs.Var(&src.env, "from-env", "import credential from environment variable (default PROXY_AUTH)")
+	fs.BoolVar(&src.stdin, "stdin", false, "read key or credential from stdin")
+	fs.StringVar(&src.user, "user", "", "proxy username")
+	fs.BoolVar(&src.passwordStdin, "password-stdin", false, "read proxy password from stdin")
+	fs.StringVar(&src.codeFile, "code-file", "", "read key passphrase from a private 0600 file")
+
+	valueFlags := map[string]bool{
+		"config": true, "server-name": true, "identity-file": true, "known-hosts": true,
+		"f": true, "file": true, "user": true, "code-file": true,
+	}
+	flagArgs, pos := splitInterspersedFlags(args, valueFlags)
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() != 2 {
+	if len(pos) != 2 {
 		return errors.New(usage)
 	}
-	name, rawURL := fs.Arg(0), fs.Arg(1)
+	if src.codeFile != "" && !src.hasSource() {
+		return errors.New("--code-file requires a key source (-f, --env, or --stdin)")
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	name, rawURL := pos[0], pos[1]
 	if err := validateAlias(name); err != nil {
 		return err
 	}
@@ -187,15 +213,40 @@ func addCommand(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	spec, _, err := f.editProxy(name, rawURL, *server, *identity, *hosts)
+	spec, p, err := f.editProxy(name, rawURL, *server, *identity, *hosts)
 	if err != nil {
 		return err
 	}
+	if visited["require-auth"] {
+		spec.RequireAuth = *requireAuth
+	}
+	if src.hasSource() {
+		if p.protocol == "ssh" {
+			return errors.New("SSH jumps use a private key or SSH agent")
+		}
+		plain, err := resolveInputCredential(p, src, false, in, stderr)
+		if err != nil {
+			return err
+		}
+		defer clear(plain)
+		token, err := sealLocal(p.scope(), plain)
+		if err != nil {
+			return err
+		}
+		spec.ProxyAuth = token
+	}
 	f.Proxies[name] = spec
+	if *use {
+		f.selectProxy(name)
+	}
 	if err := saveConfig(path, f); err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "Saved %q to %s\n", name, path)
+	if *use {
+		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", name, path, f.DefaultProxy)
+	} else {
+		fmt.Fprintf(stderr, "Saved %q to %s\n", name, path)
+	}
 	return nil
 }
 
@@ -204,29 +255,13 @@ func switchCommand(args []string, stderr io.Writer) error {
 	if len(args) != 1 || args[0] == "" {
 		return errors.New(usage)
 	}
-	path, f, err := managementConfig("")
-	if err != nil {
-		return err
-	}
-	key, err := f.selectName(args[0], false)
-	if err != nil {
-		return err
-	}
-	if _, err := parseEndpoint(f.proxySpec(key), ""); err != nil {
-		return err
-	}
-	f.selectProxy(key)
-	if err := saveConfig(path, f); err != nil {
-		return err
-	}
-	fmt.Fprintf(stderr, "Default proxy  %q\n", key)
-	return nil
+	return selectProxyByConfig("", args[0], stderr)
 }
 
 // Keep interactive setup separate from ProxyCommand. A connection must
 // never consume bytes from OpenSSH as answers to a prompt.
 func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry setup [--config PATH] [--server-name NAME] [--identity-file PATH] [--known-hosts PATH] NAME [URL]"
+	const usage = "usage: ssh-ferry setup [--config PATH] [--server-name NAME] [--identity-file PATH] [--known-hosts PATH] [-f FILE | --env | --stdin | --user USER] NAME [URL]"
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
@@ -234,16 +269,31 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 	server := fs.String("server-name", "", "TLS certificate name / SNI")
 	identity := fs.String("identity-file", "", "SSH jump private key file")
 	hosts := fs.String("known-hosts", "", "SSH jump known_hosts file")
-	if err := fs.Parse(args); err != nil {
+	var src credentialInputOptions
+	fs.StringVar(&src.file, "f", "", "import key or credential from FILE")
+	fs.StringVar(&src.file, "file", "", "import key or credential from FILE")
+	fs.Var(&src.env, "env", "import credential from environment variable (default PROXY_AUTH)")
+	fs.Var(&src.env, "from-env", "import credential from environment variable (default PROXY_AUTH)")
+	fs.BoolVar(&src.stdin, "stdin", false, "read key or credential from stdin")
+	fs.StringVar(&src.user, "user", "", "proxy username")
+	fs.BoolVar(&src.passwordStdin, "password-stdin", false, "read proxy password from stdin")
+	fs.StringVar(&src.codeFile, "code-file", "", "read key passphrase from a private 0600 file")
+
+	valueFlags := map[string]bool{
+		"config": true, "server-name": true, "identity-file": true, "known-hosts": true,
+		"f": true, "file": true, "user": true, "code-file": true,
+	}
+	flagArgs, pos := splitInterspersedFlags(args, valueFlags)
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() < 1 || fs.NArg() > 2 {
+	if len(pos) < 1 || len(pos) > 2 {
 		return errors.New(usage)
 	}
-	name := fs.Arg(0)
+	name := pos[0]
 	if err := validateAlias(name); err != nil {
 		return err
 	}
@@ -252,8 +302,8 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 		return err
 	}
 	rawURL := ""
-	if fs.NArg() == 2 {
-		rawURL = fs.Arg(1)
+	if len(pos) == 2 {
+		rawURL = pos[1]
 	} else {
 		spec, ok := f.Proxies[name]
 		if !ok {
@@ -269,13 +319,7 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 		return err
 	}
 	if p.protocol != "ssh" {
-		fmt.Fprintf(stderr, "Proxy %s\n", p.displayURL())
-		username, err := readSecret(in, stderr, false, "Proxy username (hidden): ")
-		if err != nil {
-			return err
-		}
-		defer clear(username)
-		plain, err := readAccount(username, in, stderr, false)
+		plain, err := resolveInputCredential(p, src, false, in, stderr)
 		if err != nil {
 			return err
 		}
@@ -286,6 +330,9 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 		}
 		spec.ProxyAuth = token
 	} else {
+		if src.hasSource() || src.codeFile != "" {
+			return errors.New("SSH jumps use a private key or SSH agent")
+		}
 		fmt.Fprintln(stderr, "SSH jump uses a private key or SSH agent.")
 	}
 	f.Proxies[name] = spec
@@ -300,51 +347,256 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 	return nil
 }
 
-func configureUserAgent(args []string, out, stderr io.Writer) error {
-	fs := flag.NewFlagSet("config user-agent", flag.ContinueOnError)
+func effectivePreconnect(f fileConfig) bool {
+	if f.Preconnect != nil {
+		return *f.Preconnect
+	}
+	return true
+}
+
+func effectiveVerbose(f fileConfig) int {
+	if f.Verbose > 0 {
+		return f.Verbose
+	}
+	if f.Debug {
+		return 1
+	}
+	return 0
+}
+
+func printConfigSummary(out io.Writer, f fileConfig) error {
+	cidrs := strings.Join(f.DirectCIDRs, ",")
+	if cidrs == "" {
+		cidrs = "none"
+	}
+	_, err := fmt.Fprintf(out,
+		"mode = %s\nuser-agent = %s\ndirect-timeout = %s\nconnect-timeout = %s\nfallback-delay = %s\nidle-timeout = %s\npreconnect = %t\ncache-mode = %s\ndirect-cidrs = %s\nverbose = %d\n",
+		cmp.Or(f.Mode, "auto"),
+		cmp.Or(f.UserAgent, defaultUserAgent),
+		cmp.Or(f.DirectTimeout, defaultDirectTimeout.String()),
+		cmp.Or(f.ConnectTimeout, "10s"),
+		cmp.Or(f.FallbackDelay, "200ms"),
+		cmp.Or(f.IdleTimeout, "0s"),
+		effectivePreconnect(f),
+		cmp.Or(f.Cache.Mode, "safe"),
+		cidrs,
+		effectiveVerbose(f),
+	)
+	return err
+}
+
+func configCommand(args []string, out, stderr io.Writer) error {
+	const usage = "usage: ssh-ferry config [--config PATH] [KEY [VALUE | --reset]]"
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, configHelp) }
 	cfg := fs.String("config", "", "config.json path")
-	reset := fs.Bool("reset", false, "删除已保存的 User-Agent，恢复版本和平台默认值")
-	const usage = "usage: ssh-ferry config user-agent [--config PATH] [VALUE | --reset]"
-	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
-	if err := fs.Parse(args); err != nil {
+	reset := fs.Bool("reset", false, "reset key to default")
+	flagArgs, pos := splitInterspersedFlags(args, map[string]bool{"config": true})
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() > 1 || fs.NArg() == 1 && (*reset || fs.Arg(0) == "") {
+	if len(pos) > 2 || (*reset && len(pos) != 1) {
 		return errors.New(usage)
 	}
 	path, f, err := managementConfig(*cfg)
 	if err != nil {
 		return err
 	}
-	ua := f.UserAgent
-	if *reset || fs.NArg() == 1 {
-		ua = fs.Arg(0)
+	if len(pos) == 0 {
+		return printConfigSummary(out, f)
 	}
-	if err := validateUserAgent(ua); err != nil {
-		return err
+	key := pos[0]
+	hasVal := len(pos) == 2
+	val := ""
+	if hasVal {
+		val = pos[1]
 	}
-	if ua != f.UserAgent {
-		f.UserAgent = ua
+	changed := false
+	var display string
+
+	switch key {
+	case "user-agent":
+		if hasVal && val == "" {
+			return errors.New("usage: ssh-ferry config user-agent [--config PATH] [VALUE | --reset]")
+		}
+		ua := f.UserAgent
+		if *reset {
+			ua = ""
+		} else if hasVal {
+			ua = val
+		}
+		if err := validateUserAgent(ua); err != nil {
+			return err
+		}
+		if ua != f.UserAgent {
+			f.UserAgent = ua
+			changed = true
+		}
+		display = cmp.Or(ua, defaultUserAgent)
+	case "mode":
+		if *reset {
+			if f.Mode != "" {
+				f.Mode = ""
+				changed = true
+			}
+		} else if hasVal {
+			if val != "auto" && val != "direct" && val != "proxy" {
+				return fmt.Errorf("invalid mode %q", val)
+			}
+			if f.Mode != val {
+				f.Mode = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.Mode, "auto")
+	case "direct-timeout":
+		if *reset {
+			if f.DirectTimeout != "" {
+				f.DirectTimeout = ""
+				changed = true
+			}
+		} else if hasVal {
+			if _, err := duration(val, false); err != nil {
+				return err
+			}
+			if f.DirectTimeout != val {
+				f.DirectTimeout = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.DirectTimeout, defaultDirectTimeout.String())
+	case "connect-timeout":
+		if *reset {
+			if f.ConnectTimeout != "" {
+				f.ConnectTimeout = ""
+				changed = true
+			}
+		} else if hasVal {
+			if _, err := duration(val, false); err != nil {
+				return err
+			}
+			if f.ConnectTimeout != val {
+				f.ConnectTimeout = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.ConnectTimeout, "10s")
+	case "fallback-delay":
+		if *reset {
+			if f.FallbackDelay != "" {
+				f.FallbackDelay = ""
+				changed = true
+			}
+		} else if hasVal {
+			if _, err := duration(val, true); err != nil {
+				return err
+			}
+			if f.FallbackDelay != val {
+				f.FallbackDelay = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.FallbackDelay, "200ms")
+	case "idle-timeout":
+		if *reset || (hasVal && (val == "0" || val == "0s")) {
+			if f.IdleTimeout != "" {
+				f.IdleTimeout = ""
+				changed = true
+			}
+		} else if hasVal {
+			if _, err := duration(val, true); err != nil {
+				return err
+			}
+			if f.IdleTimeout != val {
+				f.IdleTimeout = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.IdleTimeout, "0s")
+	case "preconnect":
+		if *reset {
+			if f.Preconnect != nil {
+				f.Preconnect = nil
+				changed = true
+			}
+		} else if hasVal {
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid preconnect %q", val)
+			}
+			if f.Preconnect == nil || *f.Preconnect != b {
+				f.Preconnect = &b
+				changed = true
+			}
+		}
+		display = strconv.FormatBool(effectivePreconnect(f))
+	case "cache-mode", "cache":
+		if *reset {
+			if f.Cache.Mode != "" {
+				f.Cache.Mode = ""
+				changed = true
+			}
+		} else if hasVal {
+			if val != "safe" && val != "adaptive" && val != "off" {
+				return errors.New("cache mode must be safe, adaptive or off")
+			}
+			if f.Cache.Mode != val {
+				f.Cache.Mode = val
+				changed = true
+			}
+		}
+		display = cmp.Or(f.Cache.Mode, "safe")
+	case "direct-cidrs":
+		if *reset || (hasVal && strings.TrimSpace(val) == "") {
+			if len(f.DirectCIDRs) != 0 {
+				f.DirectCIDRs = nil
+				changed = true
+			}
+		} else if hasVal {
+			parts := strings.Split(val, ",")
+			cidrs := make([]string, 0, len(parts))
+			for _, s := range parts {
+				p, err := netip.ParsePrefix(strings.TrimSpace(s))
+				if err != nil {
+					return err
+				}
+				cidrs = append(cidrs, p.Masked().String())
+			}
+			f.DirectCIDRs = cidrs
+			changed = true
+		}
+		display = strings.Join(f.DirectCIDRs, ",")
+	case "verbose":
+		if *reset {
+			if f.Verbose != 0 || f.Debug {
+				f.Verbose = 0
+				f.Debug = false
+				changed = true
+			}
+		} else if hasVal {
+			lvl, err := parseVerboseEnv(val)
+			if err != nil {
+				return errors.New("verbose level must be 0..3 or v/vv/vvv")
+			}
+			if f.Verbose != lvl || f.Debug {
+				f.Verbose = lvl
+				f.Debug = false
+				changed = true
+			}
+		}
+		display = strconv.Itoa(effectiveVerbose(f))
+	default:
+		return fmt.Errorf("unknown config key %q, run ssh-ferry help config", key)
+	}
+	if changed {
 		if err := saveConfig(path, f); err != nil {
 			return err
 		}
 	}
-	_, err = fmt.Fprintln(out, cmp.Or(ua, defaultUserAgent))
+	_, err = fmt.Fprintln(out, display)
 	return err
-}
-
-func configCommand(args []string, out, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry config user-agent [--config PATH] [VALUE | --reset]"
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stderr, usage)
-		return nil
-	}
-	if args[0] != "user-agent" {
-		return errors.New(usage)
-	}
-	return configureUserAgent(args[1:], out, stderr)
 }

@@ -96,9 +96,10 @@ jobs:
           cat > "$RUNNER_TEMP/guide.md" <<'EOF'
           ## 快速开始
 
-          本版本统一了节点凭据模型：每个节点保存一份本机加密凭据。`setup NAME [URL]` 交互设置并选中默认节点，`add NAME URL` 只维护节点，`auth set/import/remove` 更新单个节点凭据，`token --proxy NAME [--output FILE]` 生成可分发 token（口令至少 8 个字符），`export/import` 默认合并更新并按代理端点去重。User-Agent 改由 `ssh-ferry config user-agent` 管理。
-
-          旧的 `proxy` 命令命名空间和 `setup --from-env`、`auth upgrade` 等重复入口已移除；旧 `PROXY_AUTH` 只通过 `ssh-ferry auth import NAME --from-env` 转换导入，导入后可执行 `unset PROXY_AUTH`。
+          本版本重构了密钥与配置管理并引入 OpenSSH 风格的分级调试：
+          - 统一密钥命令 `ssh-ferry key`：`key NAME` 支持直接粘贴 `sf1:` 密文、`-f FILE`、环境变量 `--env`、`--stdin` 导入或修改密码，`key --gen [NAME | URL]` 支持交互输入、`-f FILE`、`--env` 或 `--saved` 为他人生成单行密文或 `-o work.key` 私有密文文件。
+          - 完善节点与全局配置增删查改：新增 `ssh-ferry set NAME` 修改协议/SNI/URL/名称、`ssh-ferry use` 切换默认节点、`add --use`、`export --no-credentials`，以及完整的 `ssh-ferry config` 全局设置管理；`setup` 也支持直接粘贴 `sf1:` 密文或 `-f work.key` 一键完成配置。
+          - 分级调试 `-v` / `-vv` / `-vvv`（兼容 `--v` / `--vv` / `--vvv`）取代旧 `--debug`，按三层粒度在 `stderr` 输出脱敏选路、DNS、预连接、TLS/ALPN 与逐地址拨号详情。
 
           请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
 
@@ -115,9 +116,9 @@ jobs:
           ssh-ferry setup work https://proxy.example.com:443
           ```
 
-          程序不内置代理地址，请将示例地址替换成实际地址。旧版用户请先在本机添加此前依赖的节点。
+          程序不内置代理地址，请将示例地址替换成实际地址。已有节点的用户保留原有 `config.json` 与 `master.key` 即可直接升级使用。
 
-          在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help setup` 查看凭据设置，`ssh-ferry help token` 查看分发流程，`ssh-ferry help check` 查看测试方法，`ssh-ferry help cache` 查看加密缓存设置。
+          在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help key` 查看密钥配置与分发，`ssh-ferry help nodes` 查看节点增删改查，`ssh-ferry help check` 查看 `-v/-vv/-vvv` 排障方法。
           EOF
           assets=(dist/ssh-ferry-* dist/README.md dist/config.example.json dist/SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

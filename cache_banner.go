@@ -69,12 +69,13 @@ func validIdentification(line []byte) bool {
 	return true
 }
 
-func (h *routeHint) watch(conn tunnel, via string, start time.Time) tunnel {
+func (h *routeHint) watch(conn tunnel, via string, start time.Time, logger traceLogger) tunnel {
 	if h == nil {
 		return conn
 	}
 	elapsed := time.Since(start)
 	return &bannerTunnel{tunnel: conn, report: func(ok bool) {
+		logger.logf(3, "cache banner verified=%t via=%s", ok, via)
 		route := ""
 		if ok {
 			route = via

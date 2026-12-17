@@ -15,7 +15,7 @@ import (
 
 func TestAliasRules(t *testing.T) {
 	isolated(t)
-	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "cache", "check", "token", "list", "help", "version", "add", "rm", "rename", "export", "import", "config", "a/b", "x:y", "a b", "be*", "^beta$"} {
+	for _, name := range []string{"2", "000", "-", "--help", "status", "proxy", "setup", "auth", "key", "cache", "check", "token", "list", "help", "version", "add", "set", "use", "rm", "rename", "export", "import", "config", "a/b", "x:y", "a b", "be*", "^beta$"} {
 		for _, args := range [][]string{{"add", "--", name, "example.org:443"}, {"setup", "--", name, "example.org:443"}} {
 			if err := run(args, strings.NewReader("\n"), io.Discard, io.Discard); err == nil {
 				t.Errorf("accepted %v", args)
@@ -76,7 +76,7 @@ func TestStatusSources(t *testing.T) {
 	exampleNodes(t)
 	t.Setenv("SSH_PROXY_SERVER", "beta")
 	t.Setenv("SSH_PROXY_PROTOCOL", "ferry")
-	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "beta"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "beta", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer

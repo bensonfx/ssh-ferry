@@ -112,7 +112,7 @@ func TestShortTokenSetup(t *testing.T) {
 	isolated(t)
 	code := writeFile(t, "code", []byte("sample secure setup code"))
 	var token, log bytes.Buffer
-	if err := run([]string{"token", "--proxy", "ferry://proxy.example.org", "--user", "test-user", "--password-stdin", "--code-file", code}, strings.NewReader("only-a-test\n"), &token, &log); err != nil {
+	if err := run([]string{"key", "--gen", "ferry://proxy.example.org", "--user", "test-user", "--password-stdin", "--code-file", code}, strings.NewReader("only-a-test\n"), &token, &log); err != nil {
 		t.Fatal(err)
 	}
 	raw := strings.TrimSpace(token.String())
@@ -122,7 +122,7 @@ func TestShortTokenSetup(t *testing.T) {
 	if err := run([]string{"add", "office", "ferry://proxy.example.org"}, nil, io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "import", "office", "--token-stdin", "--code-file", code}, strings.NewReader(raw+"\n"), io.Discard, &log); err != nil {
+	if err := run([]string{"key", "office", "--stdin", "--code-file", code}, strings.NewReader(raw+"\n"), io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
 	c, err := loadConfig(options{}, "office")
@@ -148,9 +148,9 @@ func TestLegacyHostNames(t *testing.T) {
 	exampleNodes(t)
 	t.Setenv("SSH_PROXY_MODE", "proxy")
 	t.Setenv("PROXY_AUTH", "broken-value")
-	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "add", "rm", "rename", "export", "import", "config", "cache"} {
+	for _, host := range []string{"check", "token", "list", "help", "status", "version", "setup", "proxy", "auth", "key", "add", "set", "use", "rm", "rename", "export", "import", "config", "cache"} {
 		err := run([]string{host, "22"}, nil, io.Discard, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "auth set") || strings.Contains(err.Error(), "broken-value") {
+		if err == nil || !strings.Contains(err.Error(), "ssh-ferry key") || strings.Contains(err.Error(), "broken-value") {
 			t.Fatalf("unexpected dispatch for %s: %v", host, err)
 		}
 	}

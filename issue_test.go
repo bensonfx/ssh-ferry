@@ -20,7 +20,7 @@ func TestIssuerIsStateless(t *testing.T) {
 	t.Setenv("PROXY_AUTH", "unrelated")
 	t.Setenv("SSH_PROXY_TIMEOUT", "invalid-on-purpose")
 	var output, log bytes.Buffer
-	if err := run([]string{"token", "--proxy", "office", "--user", "dummy", "--password-stdin", "--code-file", code}, strings.NewReader("unit test\n"), &output, &log); err != nil {
+	if err := run([]string{"key", "--gen", "office", "--user", "dummy", "--password-stdin", "--code-file", code}, strings.NewReader("unit test\n"), &output, &log); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(issuer)
@@ -39,7 +39,7 @@ func TestIssuerIsStateless(t *testing.T) {
 	if err := run([]string{"add", "--server-name", "gateway.example", "custom", "ferry://office.example"}, nil, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"auth", "import", "custom", "--token-stdin", "--code-file", otherCode}, strings.NewReader(token), io.Discard, io.Discard); err != nil {
+	if err := run([]string{"key", "custom", "--stdin", "--code-file", otherCode}, strings.NewReader(token), io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	c, err := loadConfig(options{}, "custom")

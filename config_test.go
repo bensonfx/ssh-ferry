@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 
 func isolated(t testing.TB) {
 	t.Helper()
-	for _, key := range []string{"SSH_PROXY_CONFIG", "SSH_PROXY_MODE", "SSH_PROXY_DEBUG", "SSH_PROXY_PROTOCOL", "SSH_PROXY_SERVER", "SSH_PROXY_TIMEOUT", "SSH_PROXY_DIRECT_CIDRS", "SSH_PROXY_FALLBACK_DELAY", "SSH_PROXY_CONNECT_TIMEOUT", "SSL_CERT_FILE", "PROXY_AUTH", "SSH_AUTH_SOCK"} {
+	for _, key := range []string{"SSH_PROXY_CONFIG", "SSH_PROXY_MODE", "SSH_FERRY_VERBOSE", "SSH_FERRY_IDLE_TIMEOUT", "SSH_PROXY_PROTOCOL", "SSH_PROXY_SERVER", "SSH_PROXY_TIMEOUT", "SSH_PROXY_DIRECT_CIDRS", "SSH_PROXY_FALLBACK_DELAY", "SSH_PROXY_CONNECT_TIMEOUT", "SSL_CERT_FILE", "PROXY_AUTH", "SSH_AUTH_SOCK"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -58,21 +59,29 @@ func TestConfig(t *testing.T) {
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	t.Setenv("SSH_PROXY_TIMEOUT", "0.25")
 	t.Setenv("SSH_PROXY_DIRECT_CIDRS", "100.64.0.0/10, 2001:db8::/32")
-	t.Setenv("SSH_PROXY_DEBUG", "true")
+	t.Setenv("SSH_FERRY_VERBOSE", "2")
 	t.Setenv("SSH_PROXY_PROTOCOL", "h2")
-	d := false
-	c, err := loadConfig(options{mode: "auto", protocol: "https", debug: &d}, "")
-	if err != nil || c.mode != "auto" || c.proxy.addr != "[::1]:443" || c.proxy.protocol != "https" || c.proxy.ServerName != "proxy.test" || c.directTimeout != 250*time.Millisecond || c.debug || len(c.cidrs) != 2 {
+	v := 0
+	c, err := loadConfig(options{mode: "auto", protocol: "https", verbose: &v}, "")
+	if err != nil || c.mode != "auto" || c.proxy.addr != "[::1]:443" || c.proxy.protocol != "https" || c.proxy.ServerName != "proxy.test" || c.directTimeout != 250*time.Millisecond || c.verbose != 0 || len(c.cidrs) != 2 {
 		t.Fatalf("merge %+v %v", c, err)
 	}
 	c, err = loadConfig(options{}, "beta.example.com:443")
-	if err != nil || c.mode != "proxy" || c.proxy.protocol != "h2" || !c.debug {
+	if err != nil || c.mode != "proxy" || c.proxy.protocol != "h2" || c.verbose != 2 {
 		t.Fatalf("overrides %+v %v", c, err)
 	}
-	for _, bad := range []string{`{"unknown":1}`, `{} {}`, `{"connect_timeout":"0s"}`, `{"mode":"bad"}`} {
+	t.Setenv("SSH_FERRY_VERBOSE", "")
+	legacyDebug := writeFile(t, "legacy-debug.json", []byte(`{"debug":true}`))
+	if c, err := loadConfig(options{config: legacyDebug}, ""); err != nil || c.verbose != 1 {
+		t.Fatalf("legacy debug config compatibility failed: %+v %v", c, err)
+	}
+	for _, bad := range []string{`{"unknown":1}`, `{} {}`, `{"connect_timeout":"0s"}`, `{"mode":"bad"}`, `{"verbose":4}`, `{"verbose":-1}`} {
 		if _, err := loadConfig(options{config: writeFile(t, "bad", []byte(bad))}, ""); err == nil {
 			t.Fatalf("accepted %s", bad)
 		}
+	}
+	if err := run([]string{"--debug", "127.0.0.1", "22"}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "-v") {
+		t.Fatalf("expected --debug migration error, got %v", err)
 	}
 }
 
@@ -127,7 +136,7 @@ func TestConfiguredAuthRequiredOnlyForProxy(t *testing.T) {
 		if err != nil || !c.proxy.RequireAuth {
 			t.Fatal(name, err)
 		}
-		if err := run([]string{"--check", "--mode", "proxy", "example.invalid", "22", name}, nil, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "auth set") {
+		if err := run([]string{"--check", "--mode", "proxy", "example.invalid", "22", name}, nil, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "ssh-ferry key") {
 			t.Fatal(err)
 		}
 	}

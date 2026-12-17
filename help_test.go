@@ -13,12 +13,13 @@ func TestHelp(t *testing.T) {
 	t.Setenv("PROXY_AUTH", "private-placeholder")
 	for _, tc := range []struct{ command, want string }{
 		{"help", "ProxyCommand ssh-ferry %h %p work"}, {"help", "ProxyCommand ssh-ferry --mode proxy %h %p work"}, {"-h", "ssh-ferry setup"}, {"--help", "ssh-ferry check"},
-		{"help setup", "auth import NAME"}, {"setup --help", "setup"}, {"help auth", "auth set"},
-		{"auth --help", "auth remove"}, {"token --help", "--output"}, {"help config", "config user-agent"},
-		{"config --help", "user_agent"}, {"help check", "--mode direct"},
+		{"help setup", "-f work.key"}, {"setup --help", "setup"}, {"help key", "key --gen"},
+		{"key --help", "--clear"}, {"help config", "config mode"},
+		{"config --help", "direct-timeout"}, {"help check", "-vv"},
 		{"check --help", "--check"}, {"help cache", "cache clear HOST"}, {"cache --help", "adaptive"},
 		{"help options", "--direct-timeout"}, {"help nodes", "ferry://"}, {"help nodes", "socks5://"},
-		{"help rm", "rm NAME"}, {"help export", "--password-stdin"}, {"help import", "端点身份"},
+		{"help set", "--protocol"}, {"set --help", "--server-name"}, {"use --help", "ssh-ferry use"},
+		{"help rm", "rm NAME"}, {"help export", "--no-credentials"}, {"help import", "端点身份"},
 		{"help rename", "rename OLD NEW"},
 	} {
 		var out, log bytes.Buffer
@@ -26,7 +27,7 @@ func TestHelp(t *testing.T) {
 			t.Fatal(tc.command, err, log.String())
 		}
 	}
-	for _, args := range [][]string{{"help", "proxy"}, {"help", "invalid"}} {
+	for _, args := range [][]string{{"help", "proxy"}, {"help", "auth"}, {"help", "token"}, {"help", "invalid"}} {
 		if err := run(args, nil, io.Discard, io.Discard); err == nil {
 			t.Fatal("legacy or invalid help topic accepted", args)
 		}

@@ -23,10 +23,11 @@ import (
 const defaultDirectTimeout = 150 * time.Millisecond
 
 type options struct {
-	cache                                string
-	config, mode, protocol, userAgent    string
-	directTimeout, connectTimeout, delay string
-	debug, preconnect                    *bool
+	cache                                             string
+	config, mode, protocol, userAgent                 string
+	directTimeout, connectTimeout, delay, idleTimeout string
+	verbose                                           *int
+	preconnect                                        *bool
 }
 
 type fileConfig struct {
@@ -40,8 +41,10 @@ type fileConfig struct {
 	DirectTimeout  string               `json:"direct_timeout,omitempty"`
 	ConnectTimeout string               `json:"connect_timeout,omitempty"`
 	FallbackDelay  string               `json:"fallback_delay,omitempty"`
+	IdleTimeout    string               `json:"idle_timeout,omitempty"`
 	DirectCIDRs    []string             `json:"direct_cidrs,omitempty"`
 	Preconnect     *bool                `json:"preconnect,omitempty"`
+	Verbose        int                  `json:"verbose,omitempty"`
 	Debug          bool                 `json:"debug,omitempty"`
 	Proxies        map[string]proxySpec `json:"proxies,omitempty"`
 }
@@ -61,13 +64,15 @@ type endpoint struct {
 }
 
 type config struct {
-	proxyName, proxySource               string
-	cache                                cachePolicy
-	mode                                 string
-	proxy                                endpoint
-	directTimeout, connectTimeout, delay time.Duration
-	cidrs                                []netip.Prefix
-	debug, preconnect                    bool
+	configFile                                        string
+	proxyName, proxySource                            string
+	cache                                             cachePolicy
+	mode                                              string
+	proxy                                             endpoint
+	directTimeout, connectTimeout, delay, idleTimeout time.Duration
+	cidrs                                             []netip.Prefix
+	verbose                                           int
+	preconnect                                        bool
 }
 
 func expand(path string) (string, error) {
@@ -144,10 +149,17 @@ func validateUserAgent(s string) error {
 
 func loadConfig(o options, proxy string) (c config, err error) {
 	var f fileConfig
-	if err = readConfig(cmp.Or(o.config, os.Getenv("SSH_PROXY_CONFIG")), &f); err != nil {
+	rawPath := cmp.Or(o.config, os.Getenv("SSH_PROXY_CONFIG"))
+	path, err := configPath(rawPath)
+	if err != nil {
 		return
 	}
-	return f.resolve(o, proxy)
+	if err = readConfig(rawPath, &f); err != nil {
+		return
+	}
+	c, err = f.resolve(o, proxy)
+	c.configFile = path
+	return
 }
 
 func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
@@ -166,11 +178,17 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 	if o.preconnect != nil {
 		c.preconnect = *o.preconnect
 	}
-	c.debug = f.Debug
-	if o.debug != nil {
-		c.debug = *o.debug
-	} else if v := os.Getenv("SSH_PROXY_DEBUG"); v != "" {
-		if c.debug, err = strconv.ParseBool(v); err != nil {
+	if f.Verbose < 0 || f.Verbose > 3 {
+		return c, errors.New("verbose level must be 0..3")
+	}
+	c.verbose = f.Verbose
+	if c.verbose == 0 && f.Debug {
+		c.verbose = 1
+	}
+	if o.verbose != nil {
+		c.verbose = min(3, max(0, *o.verbose))
+	} else if v := os.Getenv("SSH_FERRY_VERBOSE"); v != "" {
+		if c.verbose, err = parseVerboseEnv(v); err != nil {
 			return
 		}
 	}
@@ -185,6 +203,11 @@ func (f fileConfig) resolve(o options, proxy string) (c config, err error) {
 	c.delay, err = duration(cmp.Or(o.delay, os.Getenv("SSH_PROXY_FALLBACK_DELAY"), f.FallbackDelay, "200ms"), true)
 	if err != nil {
 		return
+	}
+	if rawIdle := cmp.Or(o.idleTimeout, os.Getenv("SSH_FERRY_IDLE_TIMEOUT"), f.IdleTimeout); rawIdle != "" && rawIdle != "0" {
+		if c.idleTimeout, err = duration(rawIdle, true); err != nil {
+			return
+		}
 	}
 	if v := os.Getenv("SSH_PROXY_DIRECT_CIDRS"); v != "" {
 		f.DirectCIDRs = strings.Split(v, ",")
@@ -369,6 +392,12 @@ func managementConfig(explicit string) (string, fileConfig, error) {
 }
 
 func saveConfig(path string, f fileConfig) error {
+	if f.Debug {
+		if f.Verbose == 0 {
+			f.Verbose = 1
+		}
+		f.Debug = false
+	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 		return errors.New("config must be a regular file")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {

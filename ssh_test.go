@@ -6,7 +6,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
-	"log"
 	"net"
 	"path/filepath"
 	"strings"
@@ -132,7 +131,7 @@ func TestJump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger := log.New(io.Discard, "", 0)
+	logger := traceLogger{}
 	c := config{mode: "proxy", proxy: p, connectTimeout: 2 * time.Second}
 	for _, auth := range []string{"key", "agent", "wrong-host-key"} {
 		t.Run(auth, func(t *testing.T) {

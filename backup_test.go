@@ -26,12 +26,12 @@ func TestExportImportRoundTrip(t *testing.T) {
 	for _, args := range [][]string{
 		{"add", "jump", "ssh://user@jump.example.com"},
 		{"add", "sock", "socks5h://socks.example.com:1080"},
-		{"auth", "set", "--user", "dummy", "--password-stdin", "alpha"},
-		{"auth", "set", "--user", "dummy", "--password-stdin", "beta"},
-		{"auth", "set", "--user", "dummy", "--password-stdin", "sock"},
+		{"key", "alpha", "--user", "dummy", "--password-stdin"},
+		{"key", "beta", "--user", "dummy", "--password-stdin"},
+		{"key", "sock", "--user", "dummy", "--password-stdin"},
 	} {
 		in := io.Reader(nil)
-		if args[0] == "auth" {
+		if args[0] == "key" {
 			in = strings.NewReader("unit test\n")
 		}
 		if err := run(args, in, io.Discard, &log); err != nil {
@@ -123,7 +123,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 func TestPlainExportAndImport(t *testing.T) {
 	exampleNodes(t)
 	var log bytes.Buffer
-	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "alpha"}, strings.NewReader("unit test\n"), io.Discard, &log); err != nil {
+	if err := run([]string{"key", "alpha", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test\n"), io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
 	exportPath := writeFile(t, "plain.json", nil)
@@ -179,7 +179,7 @@ func TestImportMergeUpdateAndDedupe(t *testing.T) {
 	}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	var log bytes.Buffer
-	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "same"}, strings.NewReader("old secret\n"), io.Discard, &log); err != nil {
+	if err := run([]string{"key", "same", "--user", "dummy", "--password-stdin"}, strings.NewReader("old secret\n"), io.Discard, &log); err != nil {
 		t.Fatal(err)
 	}
 	first := writePlainBackup(t, []backupNode{
@@ -323,5 +323,31 @@ func TestExportFileGuardsAndPasswordLength(t *testing.T) {
 	}
 	if info, _ := os.Stat(target); info.Mode().Perm() != 0600 {
 		t.Fatal("forced export file is not private")
+	}
+}
+
+func TestExportNoCredentialsAndSingleKeyImportHint(t *testing.T) {
+	exampleNodes(t)
+	if err := run([]string{"key", "alpha", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	exportPath := writeFile(t, "nodes.json", nil)
+	os.Remove(exportPath)
+	var stderr bytes.Buffer
+	if err := run([]string{"export", "--no-credentials", "--plain", exportPath}, nil, io.Discard, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr.String(), "contains proxy credentials") {
+		t.Fatal("unexpected credential warning on --no-credentials export", stderr.String())
+	}
+	data, _ := os.ReadFile(exportPath)
+	if bytes.Contains(data, []byte(testAuth)) || bytes.Contains(data, []byte("credential")) {
+		t.Fatal("exported credential despite --no-credentials")
+	}
+
+	singleKey := writeFile(t, "single.key", []byte("sf1:placeholder\n"))
+	err := run([]string{"import", singleKey}, nil, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "ssh-ferry key NAME -f FILE") {
+		t.Fatal("missing single-key guidance on import", err)
 	}
 }

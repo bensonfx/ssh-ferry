@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"time"
 )
 
 type socksTarget struct {
@@ -62,35 +63,50 @@ func (p endpoint) socksTarget(ctx context.Context, target string) (socksTarget, 
 	return s, nil
 }
 
-func (p endpoint) socksConnect(ctx context.Context, target string) (tunnel, error) {
+func (p endpoint) socksConnect(ctx context.Context, target string, logger traceLogger) (tunnel, error) {
 	dst, err := p.socksTarget(ctx, target)
 	if err != nil {
 		return nil, err
+	}
+	targetMode := "ip"
+	if p.protocol == "socks5h" && dst.atyp == 3 {
+		targetMode = "remote_domain"
+	} else if p.protocol == "socks5" && (dst.atyp == 1 || dst.atyp == 4) {
+		targetMode = "local_resolved"
 	}
 	addresses, err := resolveProxyAddresses(ctx, p.addr)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := raceAddresses(ctx, addresses, tcp, func(conn *net.TCPConn) { conn.Close() })
+	logger.logf(2, "proxy dns addr=%s candidates=%v", p.addr, addresses)
+	raw, err := raceAddressesTrace(ctx, p.protocol, logger, addresses, tcp, func(conn *net.TCPConn) { conn.Close() })
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("SOCKS5 proxy dial (%s): %w", p.addr, err)
 	}
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
-	err = p.socksHandshake(raw, dst)
+	hsStart := time.Now()
+	method, stage, err := p.socksHandshake(raw, dst, target)
 	if !stop() {
-		err = ctx.Err()
+		if stage == "connect_target" {
+			err = fmt.Errorf("SOCKS5 CONNECT via %s to target %s timed out: %w", p.addr, target, ctx.Err())
+		} else {
+			err = fmt.Errorf("SOCKS5 proxy handshake (%s) timed out: %w", p.addr, ctx.Err())
+		}
 	}
 	if err != nil {
+		logger.logf(2, "socks5 stage=%s target_mode=%s elapsed=%s err=%v", stage, targetMode, time.Since(hsStart).Round(time.Microsecond), err)
 		raw.Close()
 		return nil, err
 	}
+	logger.logf(2, "socks5 target_mode=%s auth_method=0x%02x elapsed=%s", targetMode, method, time.Since(hsStart).Round(time.Microsecond))
 	return raw, nil
 }
 
-func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget) error {
+func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget, target string) (byte, string, error) {
+	stage := "handshake"
 	plain, err := p.credentialBytes(true)
 	if err != nil {
-		return err
+		return 0, stage, err
 	}
 	if plain != nil {
 		defer clear(plain)
@@ -101,40 +117,44 @@ func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget) error {
 	}
 	greeting := append([]byte{5, byte(len(methods))}, methods...)
 	if _, err := conn.Write(greeting); err != nil {
-		return fmt.Errorf("SOCKS5 greeting: %w", err)
+		return 0, stage, fmt.Errorf("SOCKS5 greeting: %w", err)
 	}
 	var selected [2]byte
 	if _, err := io.ReadFull(conn, selected[:]); err != nil {
-		return fmt.Errorf("SOCKS5 greeting: %w", err)
+		return 0, stage, fmt.Errorf("SOCKS5 greeting: %w", err)
 	}
 	if selected[0] != 5 {
-		return errors.New("invalid SOCKS5 proxy response")
+		return 0, stage, errors.New("invalid SOCKS5 proxy response")
 	}
 	switch selected[1] {
 	case 0x00:
 	case 0x02:
 		if len(plain) == 0 {
-			return errors.New("SOCKS5 proxy requires a username and password, run ssh-ferry auth set or set PROXY_AUTH for this proxy")
+			return 0, stage, errors.New("SOCKS5 proxy requires a username and password, run ssh-ferry key NAME for this proxy")
 		}
 		if err := socksAuth(conn, plain); err != nil {
-			return err
+			return 0, stage, err
 		}
 	case 0xff:
 		if len(plain) == 0 {
-			return errors.New("SOCKS5 proxy requires a username and password, run ssh-ferry auth set or set PROXY_AUTH for this proxy")
+			return 0, stage, errors.New("SOCKS5 proxy requires a username and password, run ssh-ferry key NAME for this proxy")
 		}
-		return errors.New("SOCKS5 proxy rejected all offered authentication methods")
+		return 0, stage, errors.New("SOCKS5 proxy rejected all offered authentication methods")
 	default:
-		return fmt.Errorf("SOCKS5 proxy selected unsupported authentication method 0x%02x", selected[1])
+		return 0, stage, fmt.Errorf("SOCKS5 proxy selected unsupported authentication method 0x%02x", selected[1])
 	}
+	stage = "connect_target"
 	request := make([]byte, 0, 7+len(dst.addr))
 	request = append(request, 5, 1, 0, dst.atyp)
 	request = append(request, dst.addr...)
 	request = append(request, byte(dst.port>>8), byte(dst.port))
 	if _, err := conn.Write(request); err != nil {
-		return fmt.Errorf("SOCKS5 CONNECT: %w", err)
+		return 0, stage, fmt.Errorf("SOCKS5 CONNECT: %w", err)
 	}
-	return readSocksReply(conn)
+	if err := readSocksReply(conn); err != nil {
+		return 0, stage, fmt.Errorf("SOCKS5 proxy %s failed to reach target %s: %w", p.addr, target, err)
+	}
+	return selected[1], stage, nil
 }
 
 func socksAuth(conn net.Conn, plain []byte) error {

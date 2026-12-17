@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log"
 	"net"
 	"strings"
 	"testing"
@@ -224,7 +223,7 @@ func TestSOCKS5CredentialsAreSeparateFromHTTP(t *testing.T) {
 	path := writeFile(t, "config.json", []byte(`{"proxies":{"web":{"url":"https://proxy.example.com:443"},"sock":{"url":"socks5://proxy.example.com:443"}}}`))
 	t.Setenv("SSH_PROXY_CONFIG", path)
 	var out, stderr bytes.Buffer
-	if err := run([]string{"auth", "set", "--user", "dummy", "--password-stdin", "web"}, strings.NewReader("unit test"), &out, &stderr); err != nil {
+	if err := run([]string{"key", "web", "--user", "dummy", "--password-stdin"}, strings.NewReader("unit test"), &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	web, err := loadConfig(options{mode: "proxy"}, "web")
@@ -363,7 +362,7 @@ func TestSOCKS5TimeoutAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, _, err = c.connect(t.Context(), "private.invalid:22", log.New(io.Discard, "", 0)); err == nil || time.Since(start) > 2*time.Second {
+	if _, _, err = c.connect(t.Context(), "private.invalid:22", traceLogger{}); err == nil || time.Since(start) > 2*time.Second {
 		t.Fatal(err, time.Since(start))
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -371,7 +370,7 @@ func TestSOCKS5TimeoutAndCancel(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
-	if _, _, err = c.connect(ctx, "private.invalid:22", log.New(io.Discard, "", 0)); err == nil {
+	if _, _, err = c.connect(ctx, "private.invalid:22", traceLogger{}); err == nil {
 		t.Fatal("cancelled SOCKS5 connection succeeded")
 	}
 }

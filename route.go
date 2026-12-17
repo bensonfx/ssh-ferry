@@ -1,10 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -12,20 +12,29 @@ import (
 	"time"
 )
 
-func (c config) connect(ctx context.Context, target string, logger *log.Logger) (tunnel, string, error) {
-	logger.Printf("target=%s mode=%s", target, c.mode)
+func (c config) connect(ctx context.Context, target string, logger traceLogger) (tunnel, string, error) {
+	if c.mode == "direct" || c.proxy.addr == "" {
+		logger.logf(1, "target=%s mode=%s proxy=none", target, c.mode)
+	} else {
+		cred, _ := c.proxy.credentialStatus()
+		logger.logf(1, "target=%s mode=%s proxy=%q (%s, source=%s, credential=%s)", target, c.mode, cmp.Or(c.proxyName, c.proxy.addr), c.proxy.displayURL(), cmp.Or(c.proxySource, "none"), cred)
+	}
+	logger.logf(2, "config=%s direct_timeout=%s connect_timeout=%s fallback_delay=%s idle_timeout=%s preconnect=%t cache=%s cidrs=%v", cmp.Or(c.configFile, "default"), c.directTimeout, c.connectTimeout, c.delay, c.idleTimeout, c.preconnect, c.cache.mode, c.cidrs)
 	if c.mode == "direct" {
 		ctx, cancel := context.WithTimeout(ctx, c.connectTimeout)
 		defer cancel()
 		conn, err := tcp(ctx, target)
-		return conn, "direct", err
+		if err != nil {
+			return nil, "direct", fmt.Errorf("direct connect %s: %w", target, err)
+		}
+		return conn, "direct", nil
 	}
 	var warm <-chan handshakeResult
 	var hint *routeHint
 	start := time.Now()
 	if c.mode == "auto" {
 		local, cancel := context.WithTimeout(ctx, c.directTimeout)
-		addresses, localOnly, dns, err := c.localAddresses(local, target)
+		addresses, localOnly, dns, err := c.localAddresses(local, target, logger)
 		var conn *net.TCPConn
 		if err == nil {
 			if !localOnly {
@@ -33,10 +42,17 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 				budget := time.Until(remaining)
 				hint = c.hint(target, dns)
 				if hint != nil && hint.hit {
-					logger.Printf("cache=%s proxy=%t", c.cache.mode, hint.row.Proxy)
+					prefer := "direct"
+					if hint.row.Proxy {
+						prefer = "proxy"
+					}
+					logger.logf(1, "cache=%s hit=true prefer=%s", c.cache.mode, prefer)
 					if hint.row.Proxy && c.cache.mode == "adaptive" {
 						budget = min(budget, 50*time.Millisecond)
+						logger.logf(2, "cache adaptive budget=%s", budget.Round(time.Microsecond))
 					}
+				} else if c.cache.mode != "" && c.cache.mode != "off" {
+					logger.logf(2, "cache=%s hit=false", c.cache.mode)
 				}
 				// Do not charge local cache I/O against the direct dialing budget.
 				cancel()
@@ -55,36 +71,39 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 			if !localOnly && protocolFamily(c.proxy.protocol) == "http" && c.preconnect && enable {
 				prep, stop := context.WithDeadline(ctx, deadline.Add(c.connectTimeout))
 				defer stop()
-				timer, warm = c.preconnectAfter(prep, delay)
+				logger.logf(2, "preconnect scheduled delay=%s proxy=%s", max(0, delay).Round(time.Microsecond), c.proxy.addr)
+				timer, warm = c.preconnectAfter(prep, delay, logger)
 			}
-			conn, err = dialCandidates(local, addresses)
+			conn, err = dialCandidatesTrace(local, addresses, logger)
 			if timer != nil && timer.Stop() {
+				logger.logf(2, "preconnect canceled before start")
 				warm = nil
 			}
 		}
 		cancel()
 		if conn != nil {
-			return hint.watch(conn, "direct", start), "direct", nil
+			logger.logf(1, "direct connected addr=%s elapsed=%s", conn.RemoteAddr(), time.Since(start).Round(time.Microsecond))
+			return hint.watch(conn, "direct", start, logger), "direct", nil
 		}
 		if localOnly {
 			return nil, "", fmt.Errorf("loopback: %w", err)
 		}
-		logger.Printf("direct skipped or failed after %s (%v)", time.Since(start).Round(time.Microsecond), err)
+		logger.logf(1, "direct skipped or failed after %s (%v)", time.Since(start).Round(time.Microsecond), err)
 	}
 	if c.proxy.addr == "" {
 		return nil, "", errNoProxy
 	}
 	setup, cancel := context.WithTimeout(ctx, c.connectTimeout)
 	defer cancel()
-	logger.Printf("proxy=%s protocol=%s", c.proxy.addr, c.proxy.protocol)
+	logger.logf(1, "proxy=%s protocol=%s", c.proxy.addr, c.proxy.protocol)
 	var conn tunnel
 	var err error
 	via := c.proxy.protocol
 	switch protocolFamily(c.proxy.protocol) {
 	case "ssh":
-		conn, err = c.proxy.jump(setup, target)
+		conn, err = c.proxy.jump(setup, target, logger)
 	case "socks":
-		conn, err = c.proxy.socksConnect(setup, target)
+		conn, err = c.proxy.socksConnect(setup, target, logger)
 	default:
 		conn, via, err = c.connectHTTP(setup, target, logger, warm)
 	}
@@ -99,20 +118,24 @@ func (c config) connect(ctx context.Context, target string, logger *log.Logger) 
 		}
 		return nil, via, err
 	}
-	return hint.watch(conn, via, start), via, nil
+	return hint.watch(conn, via, start, logger), via, nil
 }
 
 // Only use the exact IPs selected here. A second lookup could return an
 // address outside the policy, especially with split DNS or a dual-stack host.
-func (c config) localAddresses(ctx context.Context, target string) ([]string, bool, string, error) {
+func (c config) localAddresses(ctx context.Context, target string, logger traceLogger) ([]string, bool, string, error) {
 	host, port, _ := net.SplitHostPort(target)
 	name := strings.TrimSuffix(strings.ToLower(host), ".")
 	localOnly := name == "localhost" || strings.HasSuffix(name, ".localhost")
+	dnsStart := time.Now()
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	dnsElapsed := time.Since(dnsStart).Round(time.Microsecond)
 	if err != nil {
+		logger.logf(2, "dns host=%s err=%v elapsed=%s", host, err, dnsElapsed)
 		return nil, localOnly, "", err
 	}
 	dst, localOnly := c.candidates(ips, port, localOnly)
+	logger.logf(2, "dns host=%s resolved=%v eligible=%v local_only=%t elapsed=%s", host, ips, dst, localOnly, dnsElapsed)
 	if len(dst) == 0 {
 		return nil, localOnly, "", errors.New("no eligible local address")
 	}
@@ -179,7 +202,14 @@ func interleave(ips []netip.Addr, port string) []string {
 }
 
 func tcp(ctx context.Context, addr string) (*net.TCPConn, error) {
-	d := net.Dialer{KeepAlive: 30 * time.Second}
+	d := net.Dialer{
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     15 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
+	}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -197,6 +227,28 @@ func candidateDelay(remaining time.Duration, count int) time.Duration {
 // An unbuffered handoff leaves ownership of late connections with the dialer.
 func dialCandidates(ctx context.Context, addresses []string) (*net.TCPConn, error) {
 	return raceAddresses(ctx, addresses, tcp, func(conn *net.TCPConn) { conn.Close() })
+}
+
+func dialCandidatesTrace(ctx context.Context, addresses []string, logger traceLogger) (*net.TCPConn, error) {
+	return raceAddressesTrace(ctx, "direct", logger, addresses, tcp, func(conn *net.TCPConn) { conn.Close() })
+}
+
+func raceAddressesTrace[T any](ctx context.Context, label string, logger traceLogger, addresses []string, dial func(context.Context, string) (T, error), closeConn func(T)) (T, error) {
+	if !logger.enabled(3) {
+		return raceAddresses(ctx, addresses, dial, closeConn)
+	}
+	return raceAddresses(ctx, addresses, func(ctx context.Context, addr string) (T, error) {
+		start := time.Now()
+		logger.logf(3, "dial[%s] addr=%s start", label, addr)
+		conn, err := dial(ctx, addr)
+		elapsed := time.Since(start).Round(time.Microsecond)
+		if err != nil {
+			logger.logf(3, "dial[%s] addr=%s err=%v elapsed=%s", label, addr, err, elapsed)
+		} else {
+			logger.logf(3, "dial[%s] addr=%s ok elapsed=%s", label, addr, elapsed)
+		}
+		return conn, err
+	}, closeConn)
 }
 
 func raceAddresses[T any](ctx context.Context, addresses []string, dial func(context.Context, string) (T, error), closeConn func(T)) (T, error) {

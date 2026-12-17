@@ -20,6 +20,10 @@ const saltSize = 16
 const minPassphrase = 8
 
 func unlockCode(path string, in io.Reader, stderr io.Writer, confirm bool) ([]byte, error) {
+	return unlockCodePrompt(path, "Passphrase (at least 8 characters): ", in, stderr, confirm)
+}
+
+func unlockCodePrompt(path, prompt string, in io.Reader, stderr io.Writer, confirm bool) ([]byte, error) {
 	var code []byte
 	var err error
 	if path != "" {
@@ -33,7 +37,7 @@ func unlockCode(path string, in io.Reader, stderr io.Writer, confirm bool) ([]by
 		code, err = os.ReadFile(path)
 		code = bytes.TrimSuffix(bytes.TrimSuffix(code, []byte("\n")), []byte("\r"))
 	} else {
-		code, err = readSecret(in, stderr, false, "Passphrase (at least 8 characters): ")
+		code, err = readSecret(in, stderr, false, prompt)
 	}
 	if err != nil {
 		return nil, err

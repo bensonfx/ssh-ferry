@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -110,7 +109,7 @@ func TestMultipleCandidates(t *testing.T) {
 func BenchmarkDirectSetup(b *testing.B) {
 	addr, _ := localEcho(b, "127.0.0.1")
 	c := config{mode: "auto", directTimeout: defaultDirectTimeout, preconnect: true}
-	logger := log.New(io.Discard, "", 0)
+	logger := traceLogger{}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
