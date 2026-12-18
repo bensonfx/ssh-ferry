@@ -110,7 +110,14 @@ jobs:
 
           ```sh
           mkdir -p "$HOME/.local/bin"
-          install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+          (
+            set -e
+            tmp=$(mktemp "$HOME/.local/bin/.ssh-ferry.XXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            install -m 700 ./ssh-ferry "$tmp"
+            "$tmp" --version
+            mv -f "$tmp" "$HOME/.local/bin/ssh-ferry"
+          )
           export PATH="$HOME/.local/bin:$PATH"
           ssh-ferry help
           ssh-ferry setup work https://proxy.example.com:443

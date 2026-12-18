@@ -103,6 +103,9 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 	if c.mode != "direct" && c.proxyName != "" {
 		fmt.Fprintf(out, "Effective %q  %s (%s)\n", c.proxyName, status["url"], c.proxySource)
 		fmt.Fprintf(out, "Credential %s (%s)\n", status["credential"], status["credential_source"])
+		if status["credential"] == "invalid" {
+			fmt.Fprintln(out, "本地凭据校验失败。请检查代理地址、TLS 名称和 master.key，或运行 ssh-ferry help key 重新导入。")
+		}
 		if status["credential"] == "legacy" {
 			fmt.Fprintf(out, "检测到旧格式凭据，运行 ssh-ferry key %s 更新。\n", c.proxyName)
 		}

@@ -5,9 +5,10 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 usage() {
     cat <<'HELP'
-Usage: ./make.bash [build|release|test|race|openssh-test|bench|clean]
+Usage: ./make.bash [build|install|release|test|race|openssh-test|bench|clean]
 
   ./make.bash                 Build ./ssh-ferry for this machine
+  ./make.bash install         Check and install in ~/.local/bin (override BINDIR)
   ./make.bash release         Build four binaries, archives, guides and checksums in dist/
   VERSION=v0.2.0 ./make.bash  Override the version (default: dev)
 HELP
@@ -20,7 +21,7 @@ fi
 
 case "${1:-build}" in
     build|all) target=all ;;
-    release) target=release ;;
+    install|release) target=$1 ;;
     test|race|openssh-test|bench|clean) target=$1 ;;
     -h|--help|help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;

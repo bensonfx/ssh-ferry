@@ -28,7 +28,14 @@ awk -v file="$pkg" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 700 ./ssh-ferry "$HOME/.local/bin/ssh-ferry"
+(
+  set -e
+  tmp=$(mktemp "$HOME/.local/bin/.ssh-ferry.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  install -m 700 ./ssh-ferry "$tmp"
+  "$tmp" --version
+  mv -f "$tmp" "$HOME/.local/bin/ssh-ferry"
+)
 export PATH="$HOME/.local/bin:$PATH"
 ssh-ferry help
 ```
@@ -290,6 +297,10 @@ ssh-ferry key --gen work --user bob --password-stdin --code-file pass.txt -o bob
 
 ### 密钥与节点日常维护
 
+`ssh-ferry list` 和 `ssh-ferry status` 会在本地校验凭据。`saved` 表示本机可解密，远端认证可用 `ssh-ferry check HOST 22 NAME` 另行验证。`invalid` 表示本地校验失败，请检查主密钥、节点地址和 TLS 名称。不要在不同节点间复制 `proxy_auth` 密文。
+
+如果两个可信代理确实使用同一套账号密码，运行 `ssh-ferry key backup --from work`。命令读取已有节点 `work` 的凭据，按 `backup` 的身份重新加密并覆盖其凭据。只允许同一协议族的已保存节点，不切换默认项，也不会同步后续的密码变更。连接时不会自动尝试其他节点的凭据。
+
 | 用途 | 命令 |
 | --- | --- |
 | 交互导入 `sf1:` 密文或更新密码 | `ssh-ferry key NAME` |
@@ -353,7 +364,7 @@ ssh-ferry cache reset                   # 清空并轮换缓存密钥，不影�
 
 ## 从源码编译、测试与发布
 
-在[源码仓库](https://github.com/bensonfx/ssh-ferry)中使用 Go 1.26 或更新版本、Bash 和 Make。运行 `./make.bash` 生成本机可执行文件 `ssh-ferry` 和兼容链接 `ssh-proxy-wrapper`。
+在[源码仓库](https://github.com/bensonfx/ssh-ferry)中使用 Go 1.26 或更新版本、Bash 和 Make。运行 `./make.bash` 生成本机可执行文件 `ssh-ferry` 和兼容链接 `ssh-proxy-wrapper`。执行 `./make.bash install` 会先验证新程序能启动，再原子替换 `~/.local/bin/ssh-ferry`。可通过 `BINDIR` 指定安装目录，原有代理脚本保持不变。
 
 ```sh
 ./make.bash test

@@ -15,7 +15,7 @@ import (
 func (c config) connect(ctx context.Context, target string, logger traceLogger) (tunnel, string, error) {
 	if c.mode == "direct" || c.proxy.addr == "" {
 		logger.logf(1, "target=%s mode=%s proxy=none", target, c.mode)
-	} else {
+	} else if logger.enabled(1) {
 		cred, _ := c.proxy.credentialStatus()
 		logger.logf(1, "target=%s mode=%s proxy=%q (%s, source=%s, credential=%s)", target, c.mode, cmp.Or(c.proxyName, c.proxy.addr), c.proxy.displayURL(), cmp.Or(c.proxySource, "none"), cred)
 	}

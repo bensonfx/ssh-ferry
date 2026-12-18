@@ -112,6 +112,7 @@ const keyHelp = `ssh-ferry key  统一管理本机密钥与为他人生成密钥
   ssh-ferry key work --env                 从 PROXY_AUTH 环境变量导入（--env=VAR 指定变量名）
   ssh-ferry key work --stdin               从标准输入读取密文（口令自动通过终端读取）
   ssh-ferry key work --user alice          指定用户名更新密码（自动化可加 --password-stdin）
+  ssh-ferry key backup --from work         用 work 的账号密码为 backup 重新加密，覆盖 backup 的凭据
   ssh-ferry key work --clear               清除该节点保存的密钥，保留节点
 
 2. 使用同一个命令为其他人生成可分发密钥（--gen / -g，纯本地无状态计算）
@@ -123,6 +124,8 @@ const keyHelp = `ssh-ferry key  统一管理本机密钥与为他人生成密钥
   ssh-ferry key --gen https://proxy.example.com:443 [--server-name NAME]  直接按地址生成
 
 说明
+  list/status 中 invalid 表示本地校验失败。不要复制 config.json 中的密文。
+  --from 仅用于确认共用账号的可信节点，要求同一协议族。后续修改各自独立。
   --gen 默认要求输入要分发的原始用户名和密码，避免误发管理员本机凭据；需复用本机凭据请显式加 --saved。
   解锁/加密口令至少 8 个字符；自动化可配合 --code-file FILE（0600 私有文件）与 --password-stdin。
   接收者导入密文时无需知道原始用户名和密码，导入后转存为本机主密钥加密的凭据。

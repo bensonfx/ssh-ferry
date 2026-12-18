@@ -457,3 +457,52 @@ func TestLegacyBase64LineEnding(t *testing.T) {
 		t.Fatal("accepted invalid base64")
 	}
 }
+
+func TestExplicitCredentialCopy(t *testing.T) {
+	exampleNodes(t)
+	if err := run([]string{"key", "alpha", "--stdin"}, strings.NewReader(testAuth), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	path, f, err := managementConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce a user copying a config entry and changing only its URL.
+	beta := f.Proxies["beta"]
+	beta.ProxyAuth = f.Proxies["alpha"].ProxyAuth
+	f.Proxies["beta"] = beta
+	f.Proxies["sock"] = proxySpec{URL: "socks5://proxy.example.com"}
+	if err := saveConfig(path, f); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	var out bytes.Buffer
+	if err := run([]string{"list", "--json"}, nil, &out, io.Discard); err != nil || !strings.Contains(out.String(), `"credential":"invalid"`) {
+		t.Fatal("copied credential reported as usable", err)
+	}
+	for _, args := range [][]string{
+		{"key", "alpha", "--from", "beta"}, {"key", "sock", "--from", "alpha"},
+		{"key", "beta", "--from", "alpha", "--stdin"}, {"key", "beta", "--from", "alpha", "--gen"},
+		{"key", "beta", "--from", "alpha", "--from", "delta"}, {"key", "beta", "--from="},
+		{"key", "beta", "--from", "delta"}, {"key", "beta", "--from", "missing"},
+	} {
+		if err := run(args, nil, &out, &out); err == nil {
+			t.Fatal("accepted invalid copy", args)
+		}
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("inspection or failed copy changed config")
+	}
+	if err := run([]string{"key", "beta", "--from", "alpha"}, nil, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	_, updated, err := managementConfig("")
+	if err != nil || updated.DefaultProxy != "alpha" || updated.Proxies["alpha"] != f.Proxies["alpha"] ||
+		updated.Proxies["beta"].ProxyAuth == beta.ProxyAuth || strings.Contains(out.String(), testAuth) {
+		t.Fatal("credential was not safely re-bound", err)
+	}
+	plain, err := updated.savedCredential("beta")
+	if err != nil || string(plain) != testAuth {
+		t.Fatal("re-bound credential unavailable", err)
+	}
+}

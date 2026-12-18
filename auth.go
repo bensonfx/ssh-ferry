@@ -24,6 +24,8 @@ import (
 
 const localPrefix = "sfl1:"
 
+var errLocalCredential = errors.New("local credential verification failed before proxy authentication; check address, TLS name and master.key, or re-import with ssh-ferry key NAME")
+
 type credential struct {
 	Proxy string `json:"proxy"`
 	Token string `json:"token"`
@@ -151,11 +153,11 @@ func decodeLocalCredential(scope, raw string) ([]byte, error) {
 	}
 	data, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return nil, errors.New("credential verification failed, check proxy and key")
+		return nil, errLocalCredential
 	}
 	plain, err := aead.Open(nil, nil, data, []byte(localPrefix+scope))
 	if err != nil {
-		return nil, errors.New("credential verification failed, check proxy and key")
+		return nil, errLocalCredential
 	}
 	return plain, nil
 }
@@ -525,6 +527,14 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 	fs.BoolVar(&src.passwordStdin, "password-stdin", false, "read proxy password from stdin")
 	fs.StringVar(&src.codeFile, "code-file", "", "read passphrase from a private 0600 file")
 	fs.BoolVar(&src.saved, "saved", false, "reuse the node's saved credential when generating")
+	var from string
+	fs.Func("from", "copy and re-encrypt a saved credential from another named proxy", func(name string) error {
+		if from != "" || name == "" {
+			return errors.New("specify one source proxy name")
+		}
+		from = name
+		return nil
+	})
 	clearKey := fs.Bool("clear", false, "remove the saved key for NAME")
 	gen := fs.Bool("gen", false, "generate a portable sf1 key for someone else")
 	genShort := fs.Bool("g", false, "alias for --gen")
@@ -534,7 +544,7 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 	serverName := fs.String("server-name", "", "TLS certificate name / SNI when generating for a URL")
 
 	valueFlags := map[string]bool{
-		"config": true, "f": true, "file": true, "user": true,
+		"config": true, "from": true, "f": true, "file": true, "user": true,
 		"code-file": true, "o": true, "output": true, "server-name": true,
 	}
 	flagArgs, pos := splitInterspersedFlags(args, valueFlags)
@@ -545,6 +555,9 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 		return err
 	}
 	generate := *gen || *genShort
+	if from != "" && (generate || *clearKey || src.hasSource() || src.codeFile != "" || len(pos) != 1 || pos[0] == from) {
+		return errors.New("usage: ssh-ferry key TARGET --from SOURCE (two different saved nodes)")
+	}
 	outFile := cmp.Or(*output, *outputLong)
 	if *output != "" && *outputLong != "" && *output != *outputLong {
 		return errors.New("specify only one of -o or --output")
@@ -603,7 +616,21 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "Cleared key for %q\n", name)
 		return nil
 	}
-	plain, err := resolveInputCredential(p, src, false, in, stderr)
+	// Only an explicit management command can move credentials across
+	// identities. Never search other nodes during connection setup.
+	input := p
+	if from != "" {
+		_, source, err := readNode(f, from)
+		if err != nil {
+			return err
+		}
+		if protocolFamily(source.protocol) != protocolFamily(p.protocol) {
+			return errors.New("source and target must use the same proxy protocol family")
+		}
+		input = source
+		src.saved = true
+	}
+	plain, err := resolveInputCredential(input, src, false, in, stderr)
 	if err != nil {
 		return err
 	}
@@ -687,16 +714,19 @@ func (p endpoint) credentialStatus() (string, string) {
 	if p.protocol == "ssh" {
 		return "ssh", "jump"
 	}
-	if p.ProxyAuth != "" {
-		if strings.HasPrefix(p.ProxyAuth, localPrefix) {
-			return "saved", "config"
-		}
-		return "legacy", "config"
+	source := "config"
+	if p.ProxyAuth == "" {
+		source = "profile"
+	} else if !strings.HasPrefix(p.ProxyAuth, localPrefix) {
+		return "legacy", source
 	}
-	if path, err := profilePath(p.scope()); err == nil {
-		if entry, err := loadProfile(path); err == nil && entry.Proxy == p.scope() {
-			return "saved", "profile"
-		}
+	plain, err := p.credentialBytes(false)
+	defer clear(plain)
+	if err != nil || plain != nil && validatePlainCredential(plain) != nil {
+		return "invalid", source
+	}
+	if plain != nil {
+		return "saved", source
 	}
 	return "none", "none"
 }

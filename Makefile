@@ -1,4 +1,5 @@
 GO ?= go
+BINDIR ?= $(HOME)/.local/bin
 VERSION ?= dev
 BUILD = $(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(VERSION)"
 PLATFORMS = darwin-arm64 darwin-amd64 linux-arm64 linux-amd64
@@ -6,10 +7,21 @@ BINARIES = $(addprefix dist/ssh-ferry-,$(PLATFORMS))
 
 ASSETS = $(BINARIES) $(addsuffix .tar.gz,$(BINARIES)) dist/README.md dist/config.example.json
 
-.PHONY: all test race bench release clean
+.PHONY: all install test race bench release clean
 all:
 	CGO_ENABLED=0 $(BUILD) -o ssh-ferry .
 	ln -sf ssh-ferry ssh-proxy-wrapper
+
+install: all
+	@set -eu; \
+	mkdir -p "$(BINDIR)"; \
+	tmp=$$(mktemp "$(BINDIR)/.ssh-ferry.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	install -m 700 ./ssh-ferry "$$tmp"; \
+	cmp ./ssh-ferry "$$tmp"; \
+	"$$tmp" --version; \
+	test ! -d "$(BINDIR)/ssh-ferry"; \
+	mv -f "$$tmp" "$(BINDIR)/ssh-ferry"
 
 test:
 	$(GO) vet ./...
