@@ -481,10 +481,10 @@ func TestExplicitCredentialCopy(t *testing.T) {
 		t.Fatal("copied credential reported as usable", err)
 	}
 	for _, args := range [][]string{
-		{"key", "alpha", "--from", "beta"}, {"key", "sock", "--from", "alpha"},
-		{"key", "beta", "--from", "alpha", "--stdin"}, {"key", "beta", "--from", "alpha", "--gen"},
-		{"key", "beta", "--from", "alpha", "--from", "delta"}, {"key", "beta", "--from="},
-		{"key", "beta", "--from", "delta"}, {"key", "beta", "--from", "missing"},
+		{"key", "copy", "beta", "alpha"}, {"key", "copy", "alpha", "sock"},
+		{"key", "copy", "alpha", "beta", "--stdin"}, {"key", "copy", "alpha", "beta", "--gen"},
+		{"key", "copy", "alpha", "beta", "--from", "delta"}, {"key", "beta", "--from="},
+		{"key", "copy", "delta", "beta"}, {"key", "copy", "missing", "beta"},
 	} {
 		if err := run(args, nil, &out, &out); err == nil {
 			t.Fatal("accepted invalid copy", args)
@@ -493,7 +493,7 @@ func TestExplicitCredentialCopy(t *testing.T) {
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
 		t.Fatal("inspection or failed copy changed config")
 	}
-	if err := run([]string{"key", "beta", "--from", "alpha"}, nil, &out, &out); err != nil {
+	if err := run([]string{"key", "copy", "alpha", "beta"}, nil, &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	_, updated, err := managementConfig("")

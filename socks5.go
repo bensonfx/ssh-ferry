@@ -112,7 +112,9 @@ func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget, target string) 
 		defer clear(plain)
 	}
 	methods := []byte{0x00}
-	if len(plain) > 0 {
+	if p.RequireAuth {
+		methods = []byte{0x02}
+	} else if len(plain) > 0 {
 		methods = append(methods, 0x02)
 	}
 	greeting := append([]byte{5, byte(len(methods))}, methods...)
@@ -128,6 +130,9 @@ func (p endpoint) socksHandshake(conn net.Conn, dst socksTarget, target string) 
 	}
 	switch selected[1] {
 	case 0x00:
+		if p.RequireAuth {
+			return 0, stage, errors.New("SOCKS5 proxy selected anonymous access despite required authentication")
+		}
 	case 0x02:
 		if len(plain) == 0 {
 			return 0, stage, errors.New("SOCKS5 proxy requires a username and password, run ssh-ferry key NAME for this proxy")
@@ -167,6 +172,7 @@ func socksAuth(conn net.Conn, plain []byte) error {
 	request = append(request, user...)
 	request = append(request, byte(len(pass)))
 	request = append(request, pass...)
+	defer clear(request)
 	if _, err := conn.Write(request); err != nil {
 		return fmt.Errorf("SOCKS5 authentication: %w", err)
 	}

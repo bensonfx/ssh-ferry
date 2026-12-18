@@ -96,10 +96,10 @@ jobs:
           cat > "$RUNNER_TEMP/guide.md" <<'EOF'
           ## 快速开始
 
-          本版本重构了密钥与配置管理并引入 OpenSSH 风格的分级调试：
-          - 统一密钥命令 `ssh-ferry key`：`key NAME` 支持直接粘贴 `sf1:` 密文、`-f FILE`、环境变量 `--env`、`--stdin` 导入或修改密码，`key --gen [NAME | URL]` 支持交互输入、`-f FILE`、`--env` 或 `--saved` 为他人生成单行密文或 `-o work.key` 私有密文文件。
-          - 完善节点与全局配置增删查改：新增 `ssh-ferry set NAME` 修改协议/SNI/URL/名称、`ssh-ferry use` 切换默认节点、`add --use`、`export --no-credentials`，以及完整的 `ssh-ferry config` 全局设置管理；`setup` 也支持直接粘贴 `sf1:` 密文或 `-f work.key` 一键完成配置。
-          - 分级调试 `-v` / `-vv` / `-vvv`（兼容 `--v` / `--vv` / `--vvv`）取代旧 `--debug`，按三层粒度在 `stderr` 输出脱敏选路、DNS、预连接、TLS/ALPN 与逐地址拨号详情。
+          - 一条 sf2 密钥能包含多个代理。运行 `ssh-ferry key gen work office` 生成文本，加 `-o team.key` 保存文件。请单独传递解锁口令。
+          - 接收方运行 `ssh-ferry import` 隐藏粘贴，或用 `ssh-ferry import team.key` 导入。支持 `--dry-run` 预览，单节点可加 `--use`。部分导入时退出码为 2，全部跳过为 1。
+          - 用 `ssh-ferry key set work` 修改凭据，`ssh-ferry key copy work office` 为可信目标重新加密，`ssh-ferry list work` 检查本地凭据。原有 sf1 密钥仍可用。
+          - 改进 HTTP CONNECT 响应处理、SOCKS5 强制认证和并发配置写入。源码用户可通过 `./make.bash install` 验证并原子替换程序。
 
           请下载对应系统的 **.tar.gz**，其中包含程序、中文使用指南和配置示例。也可单独下载二进制。下载后使用同一版本的 SHA256SUMS 校验。
 
@@ -120,10 +120,10 @@ jobs:
           )
           export PATH="$HOME/.local/bin:$PATH"
           ssh-ferry help
-          ssh-ferry setup work https://proxy.example.com:443
+          ssh-ferry import  # 收到 sf2 密文时使用
           ```
 
-          程序不内置代理地址，请将示例地址替换成实际地址。已有节点的用户保留原有 `config.json` 与 `master.key` 即可直接升级使用。
+          手动配置时请用 `ssh-ferry setup work https://proxy.example.com:443`，将示例地址换成实际地址。已有节点的用户保留原有 `config.json` 与 `master.key` 即可直接升级使用。
 
           在 ~/.ssh/config 对应 Host 下添加 `ProxyCommand ssh-ferry %h %p`。运行 `ssh-ferry help key` 查看密钥配置与分发，`ssh-ferry help nodes` 查看节点增删改查，`ssh-ferry help check` 查看 `-v/-vv/-vvv` 排障方法。
           EOF
@@ -135,4 +135,24 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
               --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/guide.md" "${args[@]}" \
               "${assets[@]}"
+          fi
+
+      - name: Verify published downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verify="$RUNNER_TEMP/published"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$verify"
+          cmp dist/SHA256SUMS "$verify/SHA256SUMS"
+          (cd "$verify" && sha256sum -c SHA256SUMS)
+
+      # One-time migration for this release only. Never prune future releases.
+      - name: Retire the superseded v0.6.0 release
+        if: github.ref == 'refs/tags/v0.7.0' && github.repository == 'bensonfx/ssh-ferry'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.tag_name == "v0.6.0") | .id')
+          if [[ "$previous" == "485820617" ]]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$previous"
           fi

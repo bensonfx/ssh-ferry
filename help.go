@@ -8,6 +8,7 @@ import (
 const overview = `ssh-ferry · OpenSSH 自动直连与中转
 用法  ssh-ferry [选项] HOST PORT [代理别名或 URL]
 
+收到 sf2 密钥时，运行 ssh-ferry import 粘贴，或运行 ssh-ferry import work.key 导入文件。
 首次连接（无内置节点，先将示例地址和账号换成自己的）
   1. ssh-ferry setup work https://proxy.example.com:443
      （可输入用户名密码，也可直接粘贴管理员分发的 sf1: 密文或加 -f work.key）
@@ -28,7 +29,7 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
 未选择代理时，自动模式仍可直连允许的内网目标。add 只保存节点，运行 ssh-ferry work 选为默认。
 
 常用命令
-  ssh-ferry list                    列出节点、密钥状态和编号，不带参数也可查看
+  ssh-ferry list [NAME]             列出节点、密钥状态和编号，不带参数也可查看
   ssh-ferry status                  查看当前模式、代理和配置文件路径
   ssh-ferry use work                切换默认节点（也可直接 ssh-ferry work、编号或 -）
   ssh-ferry add NAME URL            新增节点（可选 --use 设为默认、-f FILE/--env 导入密钥）
@@ -36,10 +37,12 @@ const overview = `ssh-ferry · OpenSSH 自动直连与中转
   ssh-ferry set NAME [选项]         修改节点 URL、协议、SNI、跳板参数或别名
   ssh-ferry rename OLD NEW          修改节点名称，保留密钥和选择
   ssh-ferry rm NAME                 删除节点，必要时清空默认选择
-  ssh-ferry key NAME                本机配置/导入/更新节点密钥（支持粘贴 sf1 密文、-f、--env、--clear）
-  ssh-ferry key --gen [NAME | URL]  为他人生成可分发 sf1 密文（加 -o work.key 导出文件）
-  ssh-ferry export FILE             导出节点和密钥（默认加密，--no-credentials 可不含密钥）
-  ssh-ferry import FILE             合并导入节点和密钥，不改变默认选择
+  ssh-ferry key set NAME            隐藏输入账号和密码，支持文件、环境变量或 sf1 密钥
+  ssh-ferry key copy SOURCE TARGET   复制凭据给一个或多个已保存节点
+  ssh-ferry key gen NAME [NAME ...]  生成包含所选节点的单行 sf2 密文（加 -o work.key 写文件）
+  ssh-ferry key clear NAME          清除本机凭据
+  ssh-ferry import [FILE]           粘贴或导入代理密钥，也支持备份文件
+  ssh-ferry export FILE             批量备份节点和凭据（默认加密）
   ssh-ferry check 10.20.0.8         强制测试代理隧道，默认端口 22
   ssh-ferry cache                   查看加密选路缓存统计
   ssh-ferry config [KEY [VALUE]]    查看或修改全局配置（mode、user-agent、超时、verbose 等）
@@ -68,7 +71,8 @@ setup 是交互式便利命令：保存节点定义，引导导入 sf1: 密文�
 用 --config FILE 指定配置文件，--server-name NAME 指定 TLS 验证名。
 用 ssh-ferry status 确认当前代理和配置路径。`
 
-const nodeHelp = `ssh-ferry list [--json]       列出节点、密钥状态和编号，* 为默认，- 为上一次选择
+const nodeHelp = `ssh-ferry list NAME [--json]  查看单个节点、TLS 名称与凭据状态
+ssh-ferry list [--json]       列出节点、密钥状态和编号，* 为默认，- 为上一次选择
 ssh-ferry status [--json]     查看生效配置、当前代理和密钥状态
 ssh-ferry add [选项] NAME URL 添加或更新节点（可用 --use 设为默认，-f/--env 同时导入密钥）
 ssh-ferry set [选项] NAME     单独修改已有节点的 URL、协议、SNI、跳板参数或名称
@@ -103,54 +107,45 @@ set 修改示例
 socks5://、socks5h:// 和 ssh://。裸 HOST:PORT 使用 HTTPS。
 SOCKS5 的 socks5 在本地解析目标，socks5h 交给代理解析，默认端口 1080。`
 
-const keyHelp = `ssh-ferry key  统一管理本机密钥与为他人生成密钥
+const keyHelp = `ssh-ferry key  管理代理凭据
 
-1. 为本机节点配置 / 导入 / 更新 / 清除密钥（不改默认节点）
-  ssh-ferry key work                       隐藏输入：粘贴 sf1:... 密文或输入用户名+新密码
-  ssh-ferry key work -f work.key           从密文文件（sf1:）、Base64 或 user:pass 文件导入
-  ssh-ferry key work work.key              位置参数快捷导入文件
-  ssh-ferry key work --env                 从 PROXY_AUTH 环境变量导入（--env=VAR 指定变量名）
-  ssh-ferry key work --stdin               从标准输入读取密文（口令自动通过终端读取）
-  ssh-ferry key work --user alice          指定用户名更新密码（自动化可加 --password-stdin）
-  ssh-ferry key backup --from work         用 work 的账号密码为 backup 重新加密，覆盖 backup 的凭据
-  ssh-ferry key work --clear               清除该节点保存的密钥，保留节点
+本机管理
+  ssh-ferry key set work                 隐藏粘贴 用户名:密码、sf1 密文或分别输入账号密码
+  ssh-ferry key set work -f work.key     从 sf1 密钥、Base64 或账号文件导入
+  ssh-ferry key set work --env           从 PROXY_AUTH 导入（--env=VAR 指定变量名）
+  ssh-ferry key set work --stdin         从标准输入读取凭据
+  ssh-ferry key copy work office home    用 work 的凭据覆盖两个目标节点，按各自身份重新加密
+  ssh-ferry key clear work               清除保存的凭据，保留节点
 
-2. 使用同一个命令为其他人生成可分发密钥（--gen / -g，纯本地无状态计算）
-  ssh-ferry key --gen work                 输入被分发账号密码与口令，输出单行 sf1:... 密文供复制
-  ssh-ferry key --gen work -o work.key     生成 0600 密文文件供分发（已有文件需加 --force）
-  ssh-ferry key --gen work -f account.txt  从账号文件（user:pass / sf1: / Base64）生成
-  ssh-ferry key --gen work --env           从环境变量生成
-  ssh-ferry key --gen work --saved         显式复用本机该节点已保存的凭据生成
-  ssh-ferry key --gen https://proxy.example.com:443 [--server-name NAME]  直接按地址生成
+为其他人生成包含代理节点的密钥
+  ssh-ferry key gen work                 为接收方输入账号密码和独立口令，输出一行 sf2 密文
+  ssh-ferry key gen work office home     多个同协议族的可信节点共用一次输入的账号
+  ssh-ferry key gen work -o work.key     写入 0600 私有文件，已有文件需加 --force
+  ssh-ferry key gen work office --saved  显式分发各节点已保存的账号
+  ssh-ferry import                       接收方隐藏粘贴密文并输入口令
+  ssh-ferry import work.key --use        导入单个节点并设为默认
 
-说明
-  list/status 中 invalid 表示本地校验失败。不要复制 config.json 中的密文。
-  --from 仅用于确认共用账号的可信节点，要求同一协议族。后续修改各自独立。
-  --gen 默认要求输入要分发的原始用户名和密码，避免误发管理员本机凭据；需复用本机凭据请显式加 --saved。
-  解锁/加密口令至少 8 个字符；自动化可配合 --code-file FILE（0600 私有文件）与 --password-stdin。
-  接收者导入密文时无需知道原始用户名和密码，导入后转存为本机主密钥加密的凭据。
-  旧的 auth 和 token 子命令已合并为 ssh-ferry key。`
+签发不修改本机配置。请把至少 8 个字符的解锁口令与密文分开发送。
+支持 -f FILE、--env、--stdin 或 --user USER 配合 --password-stdin。--code-file 读取私有口令文件。
+list/status 显示 invalid 表示本地凭据校验失败。不要复制 config.json 中的密文。
+兼容旧命令 key NAME、key NAME --clear、key --gen [NAME | URL]（生成仅含账号的 sf1 密钥）。`
 
-const transferHelp = `ssh-ferry export [选项] FILE   导出节点定义和已保存凭据
-ssh-ferry import [选项] FILE   合并导入节点定义和凭据
+const transferHelp = `ssh-ferry import [FILE] [--stdin] [--dry-run] [--use] [--code-file FILE | --password-stdin]
+  ssh-ferry import                        隐藏粘贴一行 sf2 密文
+  ssh-ferry import work.key --dry-run     预览将新增、更新或跳过的节点，不写文件
+  ssh-ferry import work.key --use         导入单个节点并设为默认
+  ssh-ferry import --stdin                用标准输入读取密文，另从终端读取口令
+  ssh-ferry import proxies.json           导入批量备份
 
-export
-  默认用隐藏输入的口令加密（至少 8 个字符），非交互可加 --password-stdin。
-  --no-credentials 只导出节点列表（不含凭据）；--plain 才会写出明文并警告。
-  已有文件默认不覆盖，使用 --force 才覆盖。
-  导出不包含默认选择、模式、缓存、本机主密钥；SSH 跳板只导出路径，不导出私钥。
+按端点身份合并，唯一匹配时保留本机别名。同名异址或匹配多个节点时报告冲突。
+多节点不会自动切换默认项，导入后用 ssh-ferry use NAME 选择。
+退出码 0 表示全部成功，1 表示未导入，2 表示有节点被跳过。
+旧 sf1 文件用 ssh-ferry key set NAME -f FILE 或 ssh-ferry setup NAME URL -f FILE。
 
-import
-  先完整解密并校验，再用本机密钥重新加密凭据；不会保存明文。
-  按代理端点身份合并更新，节点名作为本地别名：
-  已有同端点更新节点定义和凭据，保留已有名称；名称已被其他端点占用时跳过并报告。
-  单节点 sf1: 密文文件请使用 ssh-ferry key NAME -f FILE 或 ssh-ferry setup NAME URL -f FILE。
-  不会改变当前默认选择和上一次选择；明文导入成功后请删除原文件。
-
-  ssh-ferry export proxies.json
-  ssh-ferry export --no-credentials --plain nodes.json
-  ssh-ferry import proxies.json
-  ssh-ferry import --password-stdin proxies.json`
+ssh-ferry export [选项] FILE   备份全部节点和凭据，分发指定节点请用 key gen
+  默认加密，--password-stdin 从标准输入读取备份口令。已有文件需加 --force。
+  --no-credentials 仅备份节点，--plain 写出未加密文件，含账号时务必妥善保管。
+  不包含默认选择、缓存和主密钥。SSH 跳板仅备份路径，不含私钥。`
 
 const configHelp = `ssh-ferry config [--config PATH] [KEY [VALUE | --reset]]
 

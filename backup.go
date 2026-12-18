@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 const (
@@ -97,6 +99,30 @@ func samePath(a, b string) bool {
 	ai, errA := os.Stat(a)
 	bi, errB := os.Stat(b)
 	return errA == nil && errB == nil && os.SameFile(ai, bi)
+}
+
+// Never let --force destroy local state or the inputs needed to unlock a key.
+func checkOutputPath(out, config string, inputs ...string) error {
+	if samePath(out, config) {
+		return errors.New("refusing to overwrite the configuration file")
+	}
+	master, err := keyPath()
+	if err != nil {
+		return err
+	}
+	for _, raw := range append(inputs, master) {
+		if raw == "" {
+			continue
+		}
+		path, err := expand(raw)
+		if err != nil {
+			return err
+		}
+		if samePath(out, path) {
+			return errors.New("refusing to overwrite a credential input or master key")
+		}
+	}
+	return nil
 }
 
 func validateBackupPassword(password []byte) error {
@@ -218,8 +244,8 @@ func exportProxies(args []string, in io.Reader, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if samePath(outPath, path) {
-		return errors.New("refusing to overwrite the configuration file with an export")
+	if err := checkOutputPath(outPath, path); err != nil {
+		return err
 	}
 	payload := backupPayload{Format: backupFormat, Version: backupVersion, Proxies: []backupNode{}}
 	for _, name := range slices.Sorted(maps.Keys(f.Proxies)) {
@@ -307,89 +333,129 @@ func importedNodeSpec(node backupNode) (proxySpec, endpoint, error) {
 	return spec, p, nil
 }
 
+var errPartialImport = errors.New("some proxies were skipped")
+
 func importProxies(args []string, in io.Reader, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry import [--config PATH] [--password-stdin] FILE"
+	const usage = "usage: ssh-ferry import [--config PATH] [--dry-run] [--use] [--password-stdin | --code-file PATH] [FILE | --stdin]"
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	cfg := fs.String("config", "", "config.json path")
 	pipe := fs.Bool("password-stdin", false, "read the export password from stdin")
-	flagArgs, pos := splitInterspersedFlags(args, map[string]bool{"config": true})
+	stdin := fs.Bool("stdin", false, "read the proxy bundle from stdin")
+	codeFile := fs.String("code-file", "", "read passphrase from a private file")
+	preview := fs.Bool("dry-run", false, "preview changes without saving")
+	use := fs.Bool("use", false, "select the imported proxy (single node only)")
+	flagArgs, pos := splitInterspersedFlags(args, map[string]bool{"config": true, "code-file": true})
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if len(pos) != 1 {
+	if len(pos) > 1 || *stdin && len(pos) != 0 || *pipe && (len(pos) == 0 || *codeFile != "") {
 		return errors.New(usage)
 	}
-	inPath, err := expand(pos[0])
+	var data []byte
+	var err error
+	if len(pos) == 1 {
+		if strings.HasPrefix(pos[0], bundlePrefix) || strings.HasPrefix(pos[0], tokenPrefix) {
+			return errors.New("paste a key at the hidden prompt, never on the command line")
+		}
+		inPath, e := expand(pos[0])
+		if e != nil {
+			return e
+		}
+		data, err = os.ReadFile(inPath)
+	} else {
+		data, err = readSecret(in, stderr, *stdin, "请粘贴 sf2 代理密钥（隐藏输入）: ")
+	}
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(inPath)
-	if err != nil {
-		return err
-	}
-	if strings.HasPrefix(strings.TrimSpace(string(data)), tokenPrefix) {
+	defer clear(data)
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte(tokenPrefix)) {
 		return errors.New("this is a single-proxy key file (sf1:); run 'ssh-ferry key NAME -f FILE' or 'ssh-ferry setup NAME URL -f FILE'")
 	}
-	var envelope backupFile
-	if err := decodeStrict(data, &envelope); err != nil {
-		return fmt.Errorf("invalid export file: %w", err)
-	}
-	if envelope.Format != backupFormat {
-		return errors.New("unsupported export file")
-	}
-	if envelope.Version != backupVersion {
-		return fmt.Errorf("unsupported export file version %d", envelope.Version)
+	readCode := func() ([]byte, error) {
+		if *pipe {
+			return readBackupPassword(in, stderr, true, false)
+		}
+		return unlockCodePrompt(*codeFile, "请输入解锁口令: ", in, stderr, false)
 	}
 	var payload backupPayload
-	if envelope.Encrypted {
-		if envelope.KDF != backupKDF || envelope.Salt == "" || envelope.Data == "" || envelope.Proxies != nil {
-			return errors.New("invalid encrypted export file")
-		}
-		password, err := readBackupPassword(in, stderr, *pipe, false)
+	encrypted := true
+	isBundle := bytes.HasPrefix(bytes.TrimSpace(data), []byte(bundlePrefix))
+	if isBundle {
+		payload.Proxies, err = openBundle(string(bytes.TrimSpace(data)), readCode)
 		if err != nil {
 			return err
-		}
-		salt, err := base64.RawURLEncoding.Strict().DecodeString(envelope.Salt)
-		if err != nil || len(salt) != saltSize {
-			clear(password)
-			return errors.New("invalid encrypted export file")
-		}
-		encrypted, err := base64.RawURLEncoding.Strict().DecodeString(envelope.Data)
-		if err != nil {
-			clear(password)
-			return errors.New("invalid encrypted export file")
-		}
-		key := tokenKey(password, salt)
-		clear(password)
-		defer clear(key)
-		aead, err := newCipher(key)
-		if err != nil {
-			return err
-		}
-		plain, err := aead.Open(nil, nil, encrypted, []byte(backupAAD))
-		if err != nil {
-			return errors.New("cannot decrypt export file, check the password and file")
-		}
-		defer clear(plain)
-		if err := decodeStrict(plain, &payload); err != nil {
-			return fmt.Errorf("invalid export payload: %w", err)
-		}
-		if payload.Format != backupFormat || payload.Version != backupVersion {
-			return errors.New("unsupported export payload")
 		}
 	} else {
-		if envelope.KDF != "" || envelope.Salt != "" || envelope.Data != "" {
-			return errors.New("invalid export file")
+		var envelope backupFile
+		if err := decodeStrict(data, &envelope); err != nil {
+			return errors.New("invalid export file, expected a proxy bundle from export or key gen")
 		}
-		if *pipe {
-			return errors.New("this export file is not encrypted; --password-stdin is not needed")
+		if envelope.Format != backupFormat {
+			return errors.New("unsupported export file")
 		}
-		payload = backupPayload{Format: envelope.Format, Version: envelope.Version, Proxies: envelope.Proxies}
+		if envelope.Version != backupVersion {
+			return fmt.Errorf("unsupported export file version %d", envelope.Version)
+		}
+
+		encrypted = envelope.Encrypted
+		if encrypted {
+			if envelope.KDF != backupKDF || envelope.Salt == "" || envelope.Data == "" || envelope.Proxies != nil {
+				return errors.New("invalid encrypted export file")
+			}
+			password, err := readCode()
+			if err != nil {
+				return err
+			}
+			salt, err := base64.RawURLEncoding.Strict().DecodeString(envelope.Salt)
+			if err != nil || len(salt) != saltSize {
+				clear(password)
+				return errors.New("invalid encrypted export file")
+			}
+			encrypted, err := base64.RawURLEncoding.Strict().DecodeString(envelope.Data)
+			if err != nil {
+				clear(password)
+				return errors.New("invalid encrypted export file")
+			}
+			key := tokenKey(password, salt)
+			clear(password)
+			defer clear(key)
+			aead, err := newCipher(key)
+			if err != nil {
+				return err
+			}
+			plain, err := aead.Open(nil, nil, encrypted, []byte(backupAAD))
+			if err != nil {
+				return errors.New("cannot decrypt export file, check the password and file")
+			}
+			defer clear(plain)
+			if err := decodeStrict(plain, &payload); err != nil {
+				return fmt.Errorf("invalid export payload: %w", err)
+			}
+			if payload.Format != backupFormat || payload.Version != backupVersion {
+				return errors.New("unsupported export payload")
+			}
+		} else {
+			if envelope.KDF != "" || envelope.Salt != "" || envelope.Data != "" {
+				return errors.New("invalid export file")
+			}
+			if *pipe || *codeFile != "" || len(pos) == 0 {
+				return errors.New("this export file is not encrypted; import it by filename without passphrase options")
+			}
+			payload = backupPayload{Format: envelope.Format, Version: envelope.Version, Proxies: envelope.Proxies}
+		}
+
+	}
+	if len(payload.Proxies) == 0 {
+		return errors.New("no proxies to import")
+	}
+	if *use && len(payload.Proxies) != 1 {
+		return errors.New("--use requires exactly one proxy in the import")
 	}
 	path, f, err := managementConfig(*cfg)
 	if err != nil {
@@ -406,6 +472,7 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 	}
 	added, updated, skipped, aliasesIgnored := 0, 0, 0, 0
 	var skippedReasons []string
+	var selected string
 	for _, node := range payload.Proxies {
 		if err := validateAliasSyntax(node.Name); err != nil {
 			skipped++
@@ -427,7 +494,7 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 			}
 		} else if node.Credential != "" {
 			plain = []byte(node.Credential)
-			if err := validatePlainCredential(plain); err != nil {
+			if err := p.validateCredential(plain); err != nil {
 				clear(plain)
 				skipped++
 				skippedReasons = append(skippedReasons, fmt.Sprintf("%q: %v", node.Name, err))
@@ -441,6 +508,11 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 		switch {
 		case len(matches) > 0 && slices.Contains(matches, node.Name):
 			target = node.Name
+		case f.Proxies[node.Name].URL != "":
+			clear(plain)
+			skipped++
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q: name is already used by another endpoint", node.Name))
+			continue
 		case len(matches) == 1:
 			target = matches[0]
 			aliasIgnored = true
@@ -462,7 +534,16 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 		if exists && len(plain) == 0 {
 			spec.ProxyAuth = old.ProxyAuth
 		}
-		if len(plain) > 0 {
+		if *preview || isBundle {
+			action := "add"
+			if exists {
+				action = "update"
+			}
+			fmt.Fprintf(stderr, "%s %q  %s  credential=%t\n", action, target, p.displayURL(), len(plain) > 0)
+		}
+		if *preview {
+			clear(plain)
+		} else if len(plain) > 0 {
 			token, err := sealLocal(p.scope(), plain)
 			clear(plain)
 			if err != nil {
@@ -471,6 +552,7 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 			spec.ProxyAuth = token
 		}
 		f.Proxies[target] = spec
+		selected = target
 		if !exists {
 			added++
 			identityNames[id] = append(identityNames[id], target)
@@ -481,20 +563,49 @@ func importProxies(args []string, in io.Reader, stderr io.Writer) error {
 			}
 		}
 	}
-	if added > 0 || updated > 0 {
+	if *use && skipped != 0 {
+		return fmt.Errorf("cannot select imported proxy: %s", skippedReasons[0])
+	}
+	if !*preview && isBundle && len(pos) == 0 && !*stdin && !*use && len(payload.Proxies) == 1 && skipped == 0 {
+		if tty, ok := in.(*os.File); ok && term.IsTerminal(int(tty.Fd())) {
+			fmt.Fprintf(stderr, "将 %q 设为默认代理？[y/N] ", selected)
+			var reply string
+			fmt.Fscanln(tty, &reply)
+			*use = strings.EqualFold(reply, "y") || strings.EqualFold(reply, "yes")
+		}
+	}
+	if *use {
+		f.selectProxy(selected)
+	}
+	if *preview {
+		fmt.Fprintln(stderr, "Dry run: no files written")
+	} else if added > 0 || updated > 0 {
 		if err := saveConfig(path, f); err != nil {
 			return err
 		}
 	}
-	if !envelope.Encrypted {
+	if !encrypted && !*preview {
 		fmt.Fprintln(stderr, "Warning: this export file was not encrypted; delete it after import.")
 	}
-	fmt.Fprintf(stderr, "Imported proxies: %d added, %d updated, %d skipped\n", added, updated, skipped)
+	label := "Imported proxies"
+	if *preview {
+		label = "Planned changes"
+	}
+	fmt.Fprintf(stderr, "%s: %d added, %d updated, %d skipped\n", label, added, updated, skipped)
+	if *use {
+		fmt.Fprintf(stderr, "Default proxy  %q\n", f.DefaultProxy)
+	}
 	if aliasesIgnored > 0 {
 		fmt.Fprintf(stderr, "Kept existing names for %d duplicate endpoint(s).\n", aliasesIgnored)
 	}
 	for _, reason := range skippedReasons {
 		fmt.Fprintf(stderr, "Skipped %s\n", reason)
+	}
+	if added+updated == 0 {
+		return errors.New("no proxies could be imported")
+	}
+	if skipped != 0 {
+		return errPartialImport
 	}
 	return nil
 }

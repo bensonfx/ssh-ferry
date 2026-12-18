@@ -48,6 +48,12 @@ func startProxy(t testing.TB, target string, h3 bool, status int) *localProxy {
 			<-r.Context().Done()
 			return
 		}
+		if status == 201 {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.WriteHeader(status)
+			w.(http.Flusher).Flush()
+			return
+		}
 		if status != 200 {
 			http.Error(w, "sensitive response body", status)
 			return
@@ -459,5 +465,18 @@ func TestVerboseLevelsAndSanitization(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("-vvv missing %q:\n%s", want, logs)
 		}
+	}
+}
+
+func TestInterimCONNECTResponse(t *testing.T) {
+	for _, proto := range []string{"https", "http2", "http3"} {
+		t.Run(proto, func(t *testing.T) {
+			isolated(t)
+			p := startProxy(t, "remote.test:22", true, 201)
+			var log bytes.Buffer
+			if err := run([]string{"check", "-vv", "remote.test", "22", proto + "://" + p.addr}, nil, io.Discard, &log); err != nil || !strings.Contains(log.String(), "status=201") || p.requests.Load() != 1 {
+				t.Fatal(err, log.String())
+			}
+		})
 	}
 }

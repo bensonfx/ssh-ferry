@@ -122,23 +122,48 @@ func showStatus(out io.Writer, path string, f fileConfig, asJSON bool) error {
 }
 
 func listCommand(args []string, out, stderr io.Writer) error {
-	const usage = "usage: ssh-ferry list [--json] [--config PATH]"
+	const usage = "usage: ssh-ferry list [NAME] [--json] [--config PATH]"
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage); fs.PrintDefaults() }
 	asJSON := fs.Bool("json", false, "machine readable list")
 	cfg := fs.String("config", "", "config.json path")
-	if err := fs.Parse(args); err != nil {
+	flags, pos := splitInterspersedFlags(args, map[string]bool{"config": true})
+	if err := fs.Parse(flags); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if fs.NArg() != 0 {
+	if len(pos) > 1 {
 		return errors.New(usage)
 	}
 	_, f, err := managementConfig(*cfg)
 	if err != nil {
+		return err
+	}
+	if len(pos) == 1 {
+		name := pos[0]
+		_, p, err := readNode(f, name)
+		if err != nil {
+			return err
+		}
+		credential, source := p.credentialStatus()
+		detail := struct {
+			Name        string `json:"name"`
+			URL         string `json:"url"`
+			Protocol    string `json:"protocol"`
+			ServerName  string `json:"server_name,omitempty"`
+			RequireAuth bool   `json:"require_auth"`
+			Credential  string `json:"credential"`
+			Source      string `json:"credential_source"`
+			Default     bool   `json:"default"`
+			Previous    bool   `json:"previous"`
+		}{name, p.displayURL(), canonicalProxyScheme(p.protocol), p.ServerName, p.RequireAuth, credential, source, name == f.DefaultProxy, name == f.PreviousProxy}
+		if *asJSON {
+			return json.NewEncoder(out).Encode(detail)
+		}
+		_, err = fmt.Fprintf(out, "Name       %q\nURL        %s\nProtocol   %s\nTLS name   %q\nAuth required  %t\nCredential %s (%s)\nDefault    %t\nPrevious   %t\n", detail.Name, detail.URL, detail.Protocol, detail.ServerName, detail.RequireAuth, detail.Credential, detail.Source, detail.Default, detail.Previous)
 		return err
 	}
 	return f.listProxies(out, *asJSON)
@@ -232,18 +257,25 @@ func addCommand(args []string, in io.Reader, stderr io.Writer) error {
 			return err
 		}
 		defer clear(plain)
+		if err := p.validateCredential(plain); err != nil {
+			return err
+		}
 		token, err := sealLocal(p.scope(), plain)
 		if err != nil {
 			return err
 		}
 		spec.ProxyAuth = token
 	}
+	cleared := f.Proxies[name].ProxyAuth != "" && spec.ProxyAuth == ""
 	f.Proxies[name] = spec
 	if *use {
 		f.selectProxy(name)
 	}
 	if err := saveConfig(path, f); err != nil {
 		return err
+	}
+	if cleared {
+		fmt.Fprintf(stderr, "Cleared saved key because proxy identity changed for %q\n", name)
 	}
 	if *use {
 		fmt.Fprintf(stderr, "Saved %q to %s (default %q)\n", name, path, f.DefaultProxy)
@@ -327,6 +359,9 @@ func setupCommand(args []string, in io.Reader, stderr io.Writer) error {
 			return err
 		}
 		defer clear(plain)
+		if err := p.validateCredential(plain); err != nil {
+			return err
+		}
 		token, err := sealLocal(p.scope(), plain)
 		if err != nil {
 			return err

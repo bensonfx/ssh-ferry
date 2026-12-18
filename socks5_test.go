@@ -394,3 +394,27 @@ func TestSOCKS5ViaOutputAndProtocolOverride(t *testing.T) {
 		t.Fatal("protocol override did not switch to local DNS", request)
 	}
 }
+
+func TestSOCKSRequiredAuthentication(t *testing.T) {
+	isolated(t)
+	p := endpoint{protocol: "socks5h", addr: "proxy.example.com:1080", proxySpec: proxySpec{RequireAuth: true}}
+	saveTestCredential(t, p.protocol, p.addr, testAuth)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	client.SetDeadline(time.Now().Add(time.Second))
+	go func() {
+		var greeting [3]byte
+		if _, err := io.ReadFull(server, greeting[:]); err != nil || greeting != [3]byte{5, 1, 2} {
+			server.Close()
+			return
+		}
+		server.Write([]byte{5, 0})
+	}()
+	if _, _, err := p.socksHandshake(client, socksTarget{}, ""); err == nil || !strings.Contains(err.Error(), "anonymous") {
+		t.Fatal("authentication downgrade", err)
+	}
+	if err := run([]string{"add", "sock", "socks5h://proxy.example.com", "--stdin"}, strings.NewReader("u:"+strings.Repeat("p", 256)), io.Discard, io.Discard); err == nil {
+		t.Fatal("invalid SOCKS password length")
+	}
+}

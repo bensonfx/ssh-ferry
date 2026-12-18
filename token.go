@@ -61,10 +61,17 @@ func tokenKey(code, salt []byte) []byte {
 	return argon2.IDKey(code, salt, 3, 64*1024, 4, 32)
 }
 
-func makeToken(scope string, plain, code []byte) (string, error) {
+func validateIssueCode(plain, code []byte) error {
 	_, pw, _ := bytes.Cut(plain, []byte(":"))
 	if bytes.Equal(pw, code) {
-		return "", errors.New("the passphrase must differ from the proxy password")
+		return errors.New("the passphrase must differ from the proxy password")
+	}
+	return nil
+}
+
+func makeToken(scope string, plain, code []byte) (string, error) {
+	if err := validateIssueCode(plain, code); err != nil {
+		return "", err
 	}
 	salt := make([]byte, saltSize)
 	rand.Read(salt)

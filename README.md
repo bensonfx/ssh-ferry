@@ -44,9 +44,11 @@ ssh-ferry help
 
 ### 2. 配置代理节点与密钥
 
+**收到一行以 `sf2.` 开头的密文**　运行 `ssh-ferry import`，在隐藏提示中粘贴密文，再输入解锁口令。收到文件可运行 `ssh-ferry import work.key`。一次可以导入多个节点，使用 `ssh-ferry list` 查看，再用 `ssh-ferry use work` 选择。包内只有一个节点时可直接用 `ssh-ferry import work.key --use`。
+
 **从旧版本升级**　程序不再内置任何代理节点或默认地址。旧的 `auth` 与 `token` 命令已统一为 `ssh-ferry key`，旧的 `--debug` 改为 `-v` / `-vv` / `-vvv`。本机已有的 `config.json`、`master.key` 和 `sfl1:` 凭据无需重配即可继续使用。旧 `PROXY_AUTH` 可通过 `ssh-ferry key NAME --env` 导入，导入后连接不再读取该环境变量。
 
-首次使用时，把示例中的 `proxy.example.com:443` 换成管理员提供的实际地址。`work` 是本地自定义别名：
+没有收到整节点密钥时，把示例中的 `proxy.example.com:443` 换成管理员提供的实际地址。`work` 是本地自定义别名：
 
 ```sh
 # 方式 A：交互设置（隐藏输入：可直接粘贴管理员给的 sf1: 密文，或输入用户名+密码）
@@ -138,16 +140,18 @@ ssh-ferry rm backup                               # 删除节点；必要时清�
 ssh-ferry key work                                # 本机配置/粘贴 sf1 密文/修改密码
 ssh-ferry key work -f work.key                    # 从密文或凭据文件导入
 ssh-ferry key work --env                          # 从环境变量导入（默认 PROXY_AUTH）
-ssh-ferry key work --clear                        # 清除节点保存的密钥
-ssh-ferry key --gen work                          # 为他人生成单行 sf1 密文（复制分发）
-ssh-ferry key --gen work -o work.key              # 为他人生成 0600 密文文件
+ssh-ferry key clear work                          # 清除节点保存的密钥
+ssh-ferry key gen work office                     # 一条 sf2 密文分发两个节点
+ssh-ferry key copy work office                    # 用 work 的凭据覆盖 office
+ssh-ferry list work --json                        # 查看节点详情，隐藏账号和密码
+ssh-ferry key gen work -o work.key                # 为他人生成 0600 密文文件
 ssh-ferry export proxies.json                     # 导出节点和已保存凭据（默认加密）
 ssh-ferry import proxies.json                     # 合并导入节点和凭据，不改变当前默认
 ssh-ferry config                                  # 查看全部全局配置项
 ssh-ferry check -vv 10.20.0.8                     # 强制通过当前代理测试并输出二级调试信息
 ```
 
-不带参数等同于 `ssh-ferry list`。首次使用列表为空。没有配置代理时，自动模式仍可直连允许的内网目标。需要中转时会提示先配置代理，不会向任何预设地址发送请求。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list` 只显示每个节点是否已保存密钥；`list --json` 和 `status --json` 适合脚本读取，不会输出密码、密文或发起网络连接。
+不带参数等同于 `ssh-ferry list`。首次使用列表为空。没有配置代理时，自动模式仍可直连允许的内网目标。需要中转时会提示先配置代理，不会向任何预设地址发送请求。`*` 标记默认节点，`-` 标记上一次选择，箭头标记当前生效节点。强制直连时无生效代理。节点名称按完整名称精确匹配。列表按名称排序，增删节点后编号可能变化，脚本中建议使用完整别名。`list` 在本地验证每个节点的密钥；`list --json` 和 `status --json` 适合脚本读取，不会输出密码、密文或发起网络连接。
 
 `add` 默认只保存节点，不切换默认选择（除非加 `--use`）；`setup` 成功后选中该节点；`key` 只更新密钥、不切换默认；`set` 只修改指定属性，若更改了代理地址、TLS 身份或跨协议族（如 HTTP 改为 SOCKS5），会自动清除旧密钥并提示重新运行 `ssh-ferry key`。`status` 中的 Default 显示保存的选择，Effective 显示未指定第三个参数时的实际代理和来源。配置中的默认节点不存在时，连接会报错，可用 `ssh-ferry list` 重新选择。`SSH_PROXY_SERVER` 会覆盖已保存的默认值，`ssh-ferry status` 可以检查实际生效的设置。
 
@@ -186,7 +190,7 @@ TCP 成功只能说明端口可达。不同网络可能复用相同的内网地�
 
 推荐使用 `http2://`、`http3://` 作为标准写法；旧的 `h2://`、`h3://` 继续兼容读取和执行。通过 `add`、`set`、`setup` 保存节点时会统一写成标准写法，普通连接和查询不会改写已有配置。`--protocol` 和 `SSH_PROXY_PROTOCOL` 同时接受 `http2`/`http3` 与旧短名 `h2`/`h3`，诊断仍显示 `via=h2`、`via=h3`。HTTP/2、HTTP/3 和 HTTP/1.1 使用相同的代理凭据；SOCKS5 使用独立的凭据身份。
 
-`--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址，SOCKS5 必须明确写成 `socks5://` 或 `socks5h://`。SOCKS5 使用 RFC 1929 用户名/密码认证，认证失败或目标拒绝不会重试到其他协议。
+`--mode auto` 选择是否直连，`--protocol ferry` 选择中转传输，二者独立。传输竞速仅在握手阶段发生。只有获胜者发送认证和 CONNECT，证书验证失败、407 或其他 CONNECT 错误不会触发第二次 CONNECT。SSH 跳板必须使用 `ssh://` 地址，SOCKS5 必须明确写成 `socks5://` 或 `socks5h://`。SOCKS5 的 RFC 1929 账号密码在链路上为明文，请仅用于可信链路。启用 `require_auth` 后拒绝匿名协商。要避免自动直连阶段在本地解析目标域名，请同时使用 `--mode proxy` 和 `socks5h://`。认证失败或目标拒绝不会重试到其他协议。
 
 ### 分级排障（`-v` / `-vv` / `-vvv`）与卡死保护
 
@@ -242,64 +246,40 @@ HTTPS、HTTP/2、HTTP/3 使用 TLS 保护下的 Basic 代理认证；SOCKS5 使�
 
 ### 为其他人生成密钥
 
-针对远端代理服务器，管理员可用 `ssh-ferry key --gen` 为其他人生成加密密文，接收者全程无需知道原始用户名和密码，导入后即可在自己的客户端使用。
-
-**方式 1：生成单行密文，直接复制发送**
+先用 `add` 保存代理地址。管理员输入接收者在代理服务端已有的账号密码，设置至少 8 个字符、与代理密码不同的解锁口令。隐藏输入支持直接粘贴 `用户名:密码`，也可以分开输入。签发不会创建服务端账号、更新本机凭据或切换默认项。
 
 ```sh
-# 交互输入被分发账号的原始用户名、密码，并设置至少 8 位解锁口令
-ssh-ferry key --gen work
-# 也可直接指定远端代理地址
-ssh-ferry key --gen https://proxy.example.com:443
+ssh-ferry add work https://proxy.example.com
+ssh-ferry add office ferry://office.example.com
+ssh-ferry key gen work                        # 单节点，输出一行密文
+ssh-ferry key gen work office                 # 共用同一账号，只需输入一次
+ssh-ferry key gen work office -o team.key     # 同样的格式，写入 0600 文件
+ssh-ferry key gen work office --saved         # 各节点分别使用已保存凭据
 ```
 
-命令仅向 `stdout` 输出一行 `sf1:...` 密文，方便复制给对方。
+`sf2.随机盐.密文` 将节点别名、协议、地址、TLS 名称、认证要求和账号一起加密。随机盐为 16 字节，使用 Argon2id（64 MiB、3 轮、并行度 4）和 AES-256-GCM。前两段参与认证。文件和单行文本可以互换，密钥上限为 64 KiB。请通过不同渠道传递密文和口令。接收者可使用解密后的账号，请只分发授权给对方的凭据。
 
-**方式 2：生成密文文件，发给对方导入**
+共用账号仅限同协议族、身份各异的可信节点。加 `--saved` 可分别读取 HTTP 和 SOCKS 节点的已保存凭据。SSH 跳板使用 SSH agent 或本机私钥，定义可用 `export` 备份，不包含在 sf2 中。
 
 ```sh
-ssh-ferry key --gen work -o work.key
+ssh-ferry import                             # 在提示中粘贴密文
+ssh-ferry import team.key --dry-run          # 预览，不创建主密钥或配置
+ssh-ferry import team.key                    # 合并节点并在本机重新加密
+ssh-ferry use office                         # 明确选择默认项
+ssh-ferry import --stdin --code-file pass.txt < team.key
 ```
 
-生成的 `work.key` 权限为 `0600`，已有文件默认拒绝覆盖（加 `--force` 覆盖）。
+只导入可信来源。相同身份更新节点，唯一匹配时保留本机别名，同名异址或多重匹配时报告冲突。多个节点不会自动选中第一项。仅单节点允许 `--use`，交互粘贴单节点时可按提示选择。退出码 0 表示全部成功，1 表示失败或全部跳过，2 表示部分成功。旧脚本如果原先忽略跳过项，请检查退出码。
 
-**选择生成来源**
+签发也支持 `--stdin`、`--env`、`-f FILE` 或 `--user USER --password-stdin`。自动化可用 `--code-file` 指定 0600 口令文件。已有输出文件需要 `--force`，配置、主密钥、输入和口令文件受保护。
 
-```sh
-ssh-ferry key --gen work -f account.txt -o work.key   # 从文件生成（支持 user:pass、sf1: 或 Base64）
-ssh-ferry key --gen work --env -o work.key            # 从环境变量（默认 PROXY_AUTH，或 --env=VAR）生成
-ssh-ferry key --gen work --saved -o work.key          # 显式复用管理员本机该节点已保存的凭据生成
-ssh-ferry key --gen work --user bob --password-stdin --code-file pass.txt -o bob.key
-```
-
-**接收者导入使用**
-
-1. **首次配置节点并设为默认**：
-   ```sh
-   # 直接复制密文粘贴：运行后粘贴 sf1:... 并输入口令
-   ssh-ferry setup work https://proxy.example.com:443
-   # 或从收到的密文文件导入
-   ssh-ferry setup work https://proxy.example.com:443 -f work.key
-   ```
-2. **节点已存在，仅导入或更新密钥**：
-   ```sh
-   ssh-ferry key work               # 隐藏输入，直接粘贴 sf1:... 密文后输入口令
-   ssh-ferry key work -f work.key   # 从密文文件导入
-   pbpaste | ssh-ferry key work --stdin   # 从剪贴板管道导入（口令自动通过终端读取）
-   ```
-3. 在 OpenSSH 中配置 `ProxyCommand ssh-ferry %h %p`（如需指定节点则 `%h %p work`）。
-
-`--gen` 只在本地计算，不连接代理、不写入 `config.json`、不改变管理员默认节点。双方需使用相同的代理地址、端口和 TLS 验证名（如通过 IP 访问域名证书代理，双方均应加上 `--server-name proxy.example.com`）。
-
-`sf1:` 使用 Argon2id（64 MiB、3 轮、并行度 4、随机 16 字节盐）从口令派生密钥，使用 AES-256-GCM 和随机 nonce 加密用户名及密码并绑定代理身份。
-
-**保护范围**　仅泄露密文时仍需口令；同时泄露密文和口令的人可以还原原始代理密码，已授权的使用者也有能力提取原密码。密文没有服务端到期或撤销能力，如需撤销请在代理服务端停用账号或修改密码。
+**兼容旧版**　`ssh-ferry key --gen work` 仍生成仅包含凭据的 `sf1:` 密钥。收到这类密钥时使用 `ssh-ferry key set work` 粘贴，或用 `ssh-ferry setup work URL -f work.key` 同时指定地址。节点名称与 key 子命令重名时使用 `key set NAME` 明确指定节点。
 
 ### 密钥与节点日常维护
 
 `ssh-ferry list` 和 `ssh-ferry status` 会在本地校验凭据。`saved` 表示本机可解密，远端认证可用 `ssh-ferry check HOST 22 NAME` 另行验证。`invalid` 表示本地校验失败，请检查主密钥、节点地址和 TLS 名称。不要在不同节点间复制 `proxy_auth` 密文。
 
-如果两个可信代理确实使用同一套账号密码，运行 `ssh-ferry key backup --from work`。命令读取已有节点 `work` 的凭据，按 `backup` 的身份重新加密并覆盖其凭据。只允许同一协议族的已保存节点，不切换默认项，也不会同步后续的密码变更。连接时不会自动尝试其他节点的凭据。
+如果两个可信代理确实使用同一套账号密码，运行 `ssh-ferry key copy work backup`。命令读取已有节点 `work` 的凭据，按 `backup` 的身份重新加密并覆盖其凭据。只允许同一协议族的已保存节点，不切换默认项，也不会同步后续的密码变更。连接时不会自动尝试其他节点的凭据。
 
 | 用途 | 命令 |
 | --- | --- |
@@ -309,11 +289,11 @@ ssh-ferry key --gen work --user bob --password-stdin --code-file pass.txt -o bob
 | 从管道导入（自动从终端读口令） | `ssh-ferry key NAME --stdin` |
 | 指定用户名更新密码 | `ssh-ferry key NAME --user USER [--password-stdin]` |
 | 清除节点保存的密钥 | `ssh-ferry key NAME --clear` |
-| 为他人生成密文 / 密文文件 | `ssh-ferry key --gen [NAME \| URL] [-o FILE] [-f FILE \| --env \| --saved]` |
+| 为他人生成整节点密钥 | `ssh-ferry key gen NAME [NAME ...] [-o FILE] [-f FILE \| --env \| --saved]` |
 | 单独修改节点协议/SNI/URL/名称 | `ssh-ferry set NAME [--protocol ferry \| --url URL \| --server-name SNI \| --name NEW]` |
 | 仅导出节点列表（不含凭据） | `ssh-ferry export --no-credentials [--plain] FILE` |
 
-**存储**　节点和执行配置在 `~/.config/ssh-ferry/config.json`，本机主密钥在 `~/.local/share/ssh-ferry/master.key`，两者的私有文件权限为 `0600`。`sf1:` 导入后只在本机保存主密钥加密后的 `sfl1:` 密文，不保留解锁记录。`XDG_CONFIG_HOME`、`XDG_DATA_HOME` 可更改对应根目录；`SSH_FERRY_KEY_FILE` 可指定主密钥文件。避免将主密钥和配置文件一起同步。
+**存储**　节点和执行配置在 `~/.config/ssh-ferry/config.json`，本机主密钥在 `~/.local/share/ssh-ferry/master.key`，两者的私有文件权限为 `0600`。`sf1:` 或 `sf2.` 导入后只在本机保存主密钥加密后的 `sfl1:` 密文，不保留解锁记录。`XDG_CONFIG_HOME`、`XDG_DATA_HOME` 可更改对应根目录；`SSH_FERRY_KEY_FILE` 可指定主密钥文件。避免将主密钥和配置文件一起同步。
 
 ## 自动选路缓存
 

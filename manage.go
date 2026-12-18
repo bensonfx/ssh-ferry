@@ -134,7 +134,7 @@ func setCommand(args []string, stderr io.Writer) error {
 		next.ServerName = ""
 	}
 	clearedCred := false
-	if old.scope() != next.scope() || old.user != next.user || (old.protocol == "ssh") != (next.protocol == "ssh") {
+	if !old.sameIdentity(next) {
 		if spec.ProxyAuth != "" {
 			clearedCred = true
 		}

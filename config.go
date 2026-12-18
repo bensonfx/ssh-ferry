@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -31,8 +33,9 @@ type options struct {
 }
 
 type fileConfig struct {
-	UserAgent string      `json:"user_agent,omitempty"`
-	Cache     cacheConfig `json:"cache,omitzero"`
+	revision  [sha256.Size]byte // in-memory snapshot only, zero for a new file
+	UserAgent string            `json:"user_agent,omitempty"`
+	Cache     cacheConfig       `json:"cache,omitzero"`
 	// Legacy top-level credential, kept only so older config files still parse.
 	ProxyAuth      string               `json:"proxy_auth,omitempty"`
 	Mode           string               `json:"mode,omitempty"`
@@ -125,6 +128,7 @@ func readConfig(path string, f *fileConfig) error {
 	if d.Decode(new(any)) != io.EOF {
 		return errors.New("extra data after config")
 	}
+	f.revision = sha256.Sum256(b)
 	return nil
 }
 
@@ -398,10 +402,34 @@ func saveConfig(path string, f fileConfig) error {
 		}
 		f.Debug = false
 	}
+	// Only serialize the read/compare/rename section. Never hold a lock
+	// across a terminal prompt, credential derivation or network operation.
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("cannot lock configuration, retry the command: %w", err)
+	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 		return errors.New("config must be a regular file")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	var revision [sha256.Size]byte
+	current, err := os.ReadFile(path)
+	if err == nil {
+		revision = sha256.Sum256(current)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if f.revision != revision {
+		return errors.New("configuration changed during this operation, retry the command")
 	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {

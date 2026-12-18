@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -53,6 +54,7 @@ func (p endpoint) tlsConfig() (*tls.Config, error) {
 }
 
 type transport struct {
+	status   int
 	protocol string
 	tls      *tls.Conn
 	quic     *quic.Conn
@@ -258,7 +260,7 @@ func (c config) connectHTTP(ctx context.Context, target string, logger traceLogg
 	case "h2":
 		conn, err = t.connectHTTP2(req)
 	case "h3":
-		conn, err = t.connectHTTP3(ctx, req)
+		conn, err = t.connectHTTP3(req)
 	}
 	if !stop() {
 		err = fmt.Errorf("timed out waiting for proxy %s to reach target %s: %w", c.proxy.addr, target, ctx.Err())
@@ -273,11 +275,12 @@ func (c config) connectHTTP(ctx context.Context, target string, logger traceLogg
 		}
 		return nil, "", fmt.Errorf("%s CONNECT: %w", t.protocol, err)
 	}
-	logger.logf(2, "http CONNECT proto=%s status=200 elapsed=%s", t.protocol, connectElapsed)
+	logger.logf(2, "http CONNECT proto=%s status=%d elapsed=%s", t.protocol, t.status, connectElapsed)
 	return conn, t.protocol, nil
 }
 
-func checkStatus(resp *http.Response) error {
+func (t *transport) checkStatus(resp *http.Response) error {
+	t.status = resp.StatusCode
 	if resp.StatusCode/100 == 2 {
 		return nil
 	}
@@ -295,4 +298,29 @@ func checkStatus(resp *http.Response) error {
 		return errors.New("HTTP 504, proxy timed out reaching the target")
 	}
 	return fmt.Errorf("HTTP %d", resp.StatusCode)
+}
+
+// Use the protocol client for interim responses and stream lifetime. Setup
+// cancellation closes the transport; the request must outlive that context.
+func (t *transport) connectStream(req *http.Request, cc http.RoundTripper, closeConn func() error) (tunnel, error) {
+	pr, pw := io.Pipe()
+	req.Body = pr
+	req.ContentLength = -1
+	resp, err := cc.RoundTrip(req)
+	if err == nil {
+		err = t.checkStatus(resp)
+	}
+	if err != nil {
+		pw.Close()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		closeConn()
+		return nil, err
+	}
+	return &stream{Reader: resp.Body, Writer: pw, fin: pw.Close, close: func() error {
+		pw.Close()
+		resp.Body.Close()
+		return closeConn()
+	}}, nil
 }

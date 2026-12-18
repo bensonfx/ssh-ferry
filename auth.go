@@ -375,6 +375,9 @@ func decodeSourceText(scope, raw string, allowRawColon bool, codeFile, prompt st
 	if strings.TrimSpace(trimmed) == "" {
 		return nil, errors.New("credential is empty")
 	}
+	if strings.HasPrefix(strings.TrimSpace(trimmed), "{") || strings.HasPrefix(strings.TrimSpace(trimmed), bundlePrefix) {
+		return nil, errors.New("use ssh-ferry import for a proxy bundle")
+	}
 	if strings.HasPrefix(strings.TrimSpace(trimmed), tokenPrefix) {
 		return importTokenString(scope, strings.TrimSpace(trimmed), codeFile, prompt, in, stderr)
 	}
@@ -466,22 +469,14 @@ func resolveInputCredential(p endpoint, src credentialInputOptions, forGen bool,
 		return readAccount(username, in, stderr, src.passwordStdin)
 	default:
 		fmt.Fprintf(stderr, "Proxy %s\n", scope)
-		prompt := "Key (sf1:...) or proxy username (hidden): "
-		if forGen {
-			prompt = "Proxy username (hidden): "
-		}
-		first, err := readSecret(in, stderr, false, prompt)
+		first, err := readSecret(in, stderr, false, "Proxy username, user:password or sf1: key (hidden): ")
 		if err != nil {
 			return nil, err
 		}
-		if !forGen {
-			trimmed := strings.TrimSpace(string(first))
-			if strings.HasPrefix(trimmed, tokenPrefix) {
-				clear(first)
-				return importTokenString(scope, trimmed, src.codeFile, srcPrompt, in, stderr)
-			}
-		}
 		defer clear(first)
+		if bytes.ContainsRune(first, ':') || bytes.HasPrefix(bytes.TrimSpace(first), []byte("{")) || bytes.HasPrefix(bytes.TrimSpace(first), []byte(bundlePrefix)) {
+			return decodeSourceText(scope, string(first), true, srcCodeFile, srcPrompt, in, stderr)
+		}
 		return readAccount(first, in, stderr, false)
 	}
 }
@@ -512,7 +507,7 @@ func splitInterspersedFlags(args []string, valueFlags map[string]bool) (flags, p
 }
 
 func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
-	const usage = "Usage: ssh-ferry key [options] NAME [FILE]\n       ssh-ferry key --gen [options] [NAME | URL]"
+	const usage = "usage: ssh-ferry key set|gen|copy|clear NAME [options]; see ssh-ferry help key"
 	fs := flag.NewFlagSet("key", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, keyHelp) }
@@ -527,14 +522,6 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 	fs.BoolVar(&src.passwordStdin, "password-stdin", false, "read proxy password from stdin")
 	fs.StringVar(&src.codeFile, "code-file", "", "read passphrase from a private 0600 file")
 	fs.BoolVar(&src.saved, "saved", false, "reuse the node's saved credential when generating")
-	var from string
-	fs.Func("from", "copy and re-encrypt a saved credential from another named proxy", func(name string) error {
-		if from != "" || name == "" {
-			return errors.New("specify one source proxy name")
-		}
-		from = name
-		return nil
-	})
 	clearKey := fs.Bool("clear", false, "remove the saved key for NAME")
 	gen := fs.Bool("gen", false, "generate a portable sf1 key for someone else")
 	genShort := fs.Bool("g", false, "alias for --gen")
@@ -544,7 +531,7 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 	serverName := fs.String("server-name", "", "TLS certificate name / SNI when generating for a URL")
 
 	valueFlags := map[string]bool{
-		"config": true, "from": true, "f": true, "file": true, "user": true,
+		"config": true, "f": true, "file": true, "user": true,
 		"code-file": true, "o": true, "output": true, "server-name": true,
 	}
 	flagArgs, pos := splitInterspersedFlags(args, valueFlags)
@@ -555,12 +542,28 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 		return err
 	}
 	generate := *gen || *genShort
-	if from != "" && (generate || *clearKey || src.hasSource() || src.codeFile != "" || len(pos) != 1 || pos[0] == from) {
-		return errors.New("usage: ssh-ferry key TARGET --from SOURCE (two different saved nodes)")
-	}
 	outFile := cmp.Or(*output, *outputLong)
 	if *output != "" && *outputLong != "" && *output != *outputLong {
 		return errors.New("specify only one of -o or --output")
+	}
+	if !generate && !*clearKey && len(pos) > 0 {
+		switch pos[0] {
+		case "gen":
+			if len(pos) < 2 || *serverName != "" || *force && outFile == "" {
+				return errors.New("usage: ssh-ferry key gen NAME [NAME ...] [--saved] [-o FILE]")
+			}
+			return generateBundle(pos[1:], *cfg, outFile, *force, src, in, out, stderr)
+		case "copy":
+			if len(pos) < 3 || src.hasSource() || src.codeFile != "" || outFile != "" || *force || *serverName != "" {
+				return errors.New("usage: ssh-ferry key copy SOURCE TARGET [TARGET ...]")
+			}
+			return copyCredentials(*cfg, pos[1], pos[2:], stderr)
+		case "clear":
+			*clearKey = true
+			pos = pos[1:]
+		case "set":
+			pos = pos[1:]
+		}
 	}
 	if generate {
 		if *clearKey || len(pos) > 1 || (*force && outFile == "") {
@@ -605,37 +608,23 @@ func keyCommand(args []string, in io.Reader, out, stderr io.Writer) error {
 	if *clearKey {
 		spec.ProxyAuth = ""
 		f.Proxies[name] = spec
+		if err := saveConfig(path, f); err != nil {
+			return err
+		}
 		if profile, profileErr := profilePath(p.scope()); profileErr == nil {
 			if removeErr := os.Remove(profile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 				return removeErr
 			}
 		}
-		if err := saveConfig(path, f); err != nil {
-			return err
-		}
 		fmt.Fprintf(stderr, "Cleared key for %q\n", name)
 		return nil
 	}
-	// Only an explicit management command can move credentials across
-	// identities. Never search other nodes during connection setup.
-	input := p
-	if from != "" {
-		_, source, err := readNode(f, from)
-		if err != nil {
-			return err
-		}
-		if protocolFamily(source.protocol) != protocolFamily(p.protocol) {
-			return errors.New("source and target must use the same proxy protocol family")
-		}
-		input = source
-		src.saved = true
-	}
-	plain, err := resolveInputCredential(input, src, false, in, stderr)
+	plain, err := resolveInputCredential(p, src, false, in, stderr)
 	if err != nil {
 		return err
 	}
 	defer clear(plain)
-	if err := validatePlainCredential(plain); err != nil {
+	if err := p.validateCredential(plain); err != nil {
 		return err
 	}
 	token, err := sealLocal(p.scope(), plain)
@@ -676,7 +665,7 @@ func generateKey(target, cfgPath, serverName, outFile string, force bool, src cr
 		return err
 	}
 	defer clear(plain)
-	if err := validatePlainCredential(plain); err != nil {
+	if err := p.validateCredential(plain); err != nil {
 		return err
 	}
 	code, err := unlockCode(src.codeFile, in, stderr, true)
@@ -688,12 +677,23 @@ func generateKey(target, cfgPath, serverName, outFile string, force bool, src cr
 	if err != nil {
 		return err
 	}
+	return writeIssuedKey(token, cfgPath, outFile, force, src, out, stderr)
+}
+
+func writeIssuedKey(token, cfgPath, outFile string, force bool, src credentialInputOptions, out, stderr io.Writer) error {
 	if outFile == "" {
-		_, err = fmt.Fprintln(out, token)
+		_, err := fmt.Fprintln(out, token)
 		return err
 	}
 	path, err := expand(outFile)
 	if err != nil {
+		return err
+	}
+	configFile, err := configPath(cmp.Or(cfgPath, os.Getenv("SSH_PROXY_CONFIG")))
+	if err != nil {
+		return err
+	}
+	if err := checkOutputPath(path, configFile, src.file, src.codeFile); err != nil {
 		return err
 	}
 	if !force {
@@ -722,7 +722,7 @@ func (p endpoint) credentialStatus() (string, string) {
 	}
 	plain, err := p.credentialBytes(false)
 	defer clear(plain)
-	if err != nil || plain != nil && validatePlainCredential(plain) != nil {
+	if err != nil || plain != nil && p.validateCredential(plain) != nil {
 		return "invalid", source
 	}
 	if plain != nil {

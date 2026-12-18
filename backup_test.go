@@ -189,7 +189,7 @@ func TestImportMergeUpdateAndDedupe(t *testing.T) {
 		{Name: "multi-alias", URL: "https://multi.example.com", Credential: testAuth},
 	})
 	log.Reset()
-	if err := run([]string{"import", first}, nil, io.Discard, &log); err != nil {
+	if err := run([]string{"import", first}, nil, io.Discard, &log); err != errPartialImport {
 		t.Fatal(err)
 	}
 	var f fileConfig
@@ -272,7 +272,7 @@ func TestImportSkipsInvalidEntriesAndRejectsOldFlag(t *testing.T) {
 		{Name: "sshbad", URL: "ssh://user@jump.example.com", Credential: testAuth},
 	})
 	var log bytes.Buffer
-	if err := run([]string{"import", file}, nil, io.Discard, &log); err != nil {
+	if err := run([]string{"import", file}, nil, io.Discard, &log); err != errPartialImport {
 		t.Fatal(err)
 	}
 	var f fileConfig

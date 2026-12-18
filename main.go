@@ -20,6 +20,9 @@ var version = "dev"
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "ssh-ferry:", err)
+		if errors.Is(err, errPartialImport) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }

@@ -141,6 +141,10 @@ func (f fileConfig) resolveProxy(explicit, protocol string) (key, source string,
 	return
 }
 
+func (p endpoint) sameIdentity(other endpoint) bool {
+	return p.scope() == other.scope() && p.user == other.user && protocolFamily(p.protocol) == protocolFamily(other.protocol)
+}
+
 // Change an endpoint without transferring credentials or SSH key paths to
 // a different address, TLS identity or SSH account.
 func (f fileConfig) editProxy(key, url, server, identity, hosts string) (proxySpec, endpoint, error) {
@@ -156,7 +160,7 @@ func (f fileConfig) editProxy(key, url, server, identity, hosts string) (proxySp
 		spec.ServerName = server
 		p.ServerName = server
 	}
-	if oldErr != nil || old.scope() != p.scope() || old.user != p.user || (old.protocol == "ssh") != (p.protocol == "ssh") {
+	if oldErr != nil || !old.sameIdentity(p) {
 		spec.ProxyAuth = ""
 		spec.IdentityFile = ""
 		spec.KnownHosts = ""
