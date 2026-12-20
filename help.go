@@ -153,7 +153,7 @@ const configHelp = `ssh-ferry config [--config PATH] [KEY [VALUE | --reset]]
   ssh-ferry config user-agent "Example/1.0"     设置 HTTP CONNECT 的 User-Agent
   ssh-ferry config mode proxy                   设置默认模式（auto|direct|proxy）
   ssh-ferry config direct-timeout 300ms         设置自动直连预算
-  ssh-ferry config connect-timeout 10s          设置建连及首包响应超时
+  ssh-ferry config connect-timeout 10s          设置建连、首包和 SSH 启动响应超时
   ssh-ferry config fallback-delay 200ms         设置 ferry 模式下 TLS 延迟
   ssh-ferry config idle-timeout 2m              设置会话无数据断开超时（默认 0s 关闭）
   ssh-ferry config preconnect false             关闭预连接
@@ -176,7 +176,9 @@ ssh-ferry --check [选项] HOST PORT [代理]  遵循当前选路策略
 -vv  增加配置摘要、DNS 解析过滤、预连接、TLS/ALPN 与 CONNECT/SOCKS5/SSH 阶段耗时
 -vvv 增加逐候选地址拨号详情、缓存 banner 验证与转发流统计
 
-连接防卡死保护：建连及隧道建立后首包响应受 --connect-timeout（默认 10s）保护；
+--connect-timeout（默认 10s）分别限制建连和首包响应。OpenSSH 等待完整 SSH 版本行。
+首个超时周期结束时，若版本交换后客户端最后发出的数据尚无回包，从发送时起等待一个完整周期。
+期间任一方向有新流量即结束检查。耗时认证或启动时长时间静默可增大 --connect-timeout。
 TCP/HTTP2/HTTP3/SSH 跳板约 25–30s 自动检测死连接；可选 --idle-timeout 限制无数据空闲超时；
 建议同时在 ~/.ssh/config 中配置 ServerAliveInterval 15 与 ServerAliveCountMax 3。
 

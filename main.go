@@ -124,7 +124,7 @@ func run(args []string, in io.Reader, out, stderr io.Writer) error {
 	fs.StringVar(&o.userAgent, "user-agent", "", "仅本次 HTTP CONNECT 使用的 User-Agent")
 	fs.StringVar(&o.protocol, "protocol", "", "https、http2、http3、ferry、socks5、socks5h 或 ssh")
 	fs.StringVar(&o.directTimeout, "direct-timeout", "", "自动直连预算（默认 "+defaultDirectTimeout.String()+"）")
-	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "强制直连、代理建连或远端首包超时（默认 10s）")
+	fs.StringVar(&o.connectTimeout, "connect-timeout", "", "建连、首包和 SSH 启动响应超时（默认 10s）")
 	fs.StringVar(&o.delay, "fallback-delay", "", "ferry 模式下 TLS 加入竞速的延迟（默认 200ms）")
 	fs.StringVar(&o.idleTimeout, "idle-timeout", "", "会话无数据超时自动断开（默认 0 关闭，如 2m）")
 	fs.StringVar(&o.cache, "cache", "", "safe（默认）、adaptive 或 off")

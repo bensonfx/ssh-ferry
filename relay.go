@@ -33,12 +33,16 @@ type relayOptions struct {
 }
 
 type countingWriter struct {
-	w    io.Writer
-	n    *atomic.Int64
-	last *atomic.Int64
+	w     io.Writer
+	n     *atomic.Int64
+	last  *atomic.Int64
+	watch *startupWatch
 }
 
-func (c countingWriter) Write(p []byte) (int, error) {
+func (c *countingWriter) Write(p []byte) (int, error) {
+	if c.watch != nil && len(p) > 0 {
+		c.watch.sending(p)
+	}
 	n, err := c.w.Write(p)
 	if n > 0 {
 		c.n.Add(int64(n))
@@ -48,18 +52,17 @@ func (c countingWriter) Write(p []byte) (int, error) {
 }
 
 type countingReader struct {
-	r        io.Reader
-	n        *atomic.Int64
-	last     *atomic.Int64
-	gotFirst *atomic.Bool
-	onFirst  func()
+	r     io.Reader
+	watch *startupWatch
+	n     *atomic.Int64
+	last  *atomic.Int64
 }
 
 func (c countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
-		if !c.gotFirst.Swap(true) && c.onFirst != nil {
-			c.onFirst()
+		if c.watch != nil && !c.watch.done.Load() {
+			c.watch.pending.Store(0)
 		}
 		c.n.Add(int64(n))
 		c.last.Store(time.Now().UnixNano())
@@ -80,7 +83,9 @@ func relaySession(conn tunnel, in io.Reader, out io.Writer, opt relayOptions) er
 
 	var upBytes, downBytes, lastActivity atomic.Int64
 	lastActivity.Store(start.UnixNano())
-	var gotFirst atomic.Bool
+	var watch *startupWatch
+	var startup <-chan time.Time
+	var timer *time.Timer
 	var abortOnce sync.Once
 	var abortReason atomic.Pointer[error]
 	abort := func(reason error) {
@@ -90,14 +95,12 @@ func relaySession(conn tunnel, in io.Reader, out io.Writer, opt relayOptions) er
 		})
 	}
 
-	var firstTimer *time.Timer
 	if opt.firstByteLimit > 0 {
-		firstTimer = time.AfterFunc(opt.firstByteLimit, func() {
-			if !gotFirst.Load() {
-				abort(fmt.Errorf("target %s (via %s) did not respond within %s (remote host or tunnel may be hung)", opt.target, opt.via, opt.firstByteLimit))
-			}
-		})
-		defer firstTimer.Stop()
+		watch = &startupWatch{start: start, limit: opt.firstByteLimit}
+		timer = time.NewTimer(opt.firstByteLimit)
+		defer timer.Stop()
+		startup = timer.C
+		conn = watch.observe(conn)
 	}
 
 	if opt.idleTimeout > 0 {
@@ -125,58 +128,67 @@ func relaySession(conn tunnel, in io.Reader, out io.Writer, opt relayOptions) er
 	upload := make(chan error, 1)
 	download := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(countingWriter{w: conn, n: &upBytes, last: &lastActivity}, in)
+		_, err := io.Copy(&countingWriter{w: conn, watch: watch, n: &upBytes, last: &lastActivity}, in)
 		if err == nil {
 			err = conn.CloseWrite()
 		}
 		upload <- err
 	}()
 	go func() {
-		cr := countingReader{
-			r:        conn,
-			n:        &downBytes,
-			last:     &lastActivity,
-			gotFirst: &gotFirst,
-			onFirst: func() {
-				if firstTimer != nil {
-					firstTimer.Stop()
-				}
-			},
-		}
+		cr := countingReader{r: conn, watch: watch, n: &downBytes, last: &lastActivity}
 		_, err := io.Copy(out, cr)
 		download <- err
 	}()
 
 	var uErr, dErr error
-	select {
-	case uErr = <-upload:
-		if uErr == nil {
-			if opt.drainTimeout > 0 {
-				prevDown := downBytes.Load()
-				drainTimer := time.NewTimer(opt.drainTimeout)
-			drainLoop:
-				for {
-					select {
-					case dErr = <-download:
-						drainTimer.Stop()
-						break drainLoop
-					case <-drainTimer.C:
-						curDown := downBytes.Load()
-						if curDown > prevDown {
-							prevDown = curDown
-							drainTimer.Reset(opt.drainTimeout)
-							continue
-						}
-						abort(fmt.Errorf("remote peer %s (via %s) did not close after local EOF within %s", opt.target, opt.via, opt.drainTimeout))
-						dErr = <-download
-						break drainLoop
-					}
-				}
+	uploaded := false
+wait:
+	for {
+		select {
+		case <-startup:
+			startup = nil
+			delay, err := watch.check(opt, downBytes.Load())
+			if delay > 0 {
+				timer.Reset(delay)
+				startup = timer.C
 			} else {
-				dErr = <-download
+				watch.done.Store(true)
+				if err != nil {
+					abort(err)
+				}
 			}
+		case dErr = <-download:
+			break wait
+		case uErr = <-upload:
+			uploaded = true
+			break wait
 		}
-	case dErr = <-download:
+	}
+	if uploaded && uErr == nil {
+		if opt.drainTimeout > 0 {
+			prevDown := downBytes.Load()
+			drainTimer := time.NewTimer(opt.drainTimeout)
+		drainLoop:
+			for {
+				select {
+				case dErr = <-download:
+					drainTimer.Stop()
+					break drainLoop
+				case <-drainTimer.C:
+					curDown := downBytes.Load()
+					if curDown > prevDown {
+						prevDown = curDown
+						drainTimer.Reset(opt.drainTimeout)
+						continue
+					}
+					abort(fmt.Errorf("remote peer %s (via %s) did not close after local EOF within %s", opt.target, opt.via, opt.drainTimeout))
+					dErr = <-download
+					break drainLoop
+				}
+			}
+		} else {
+			dErr = <-download
+		}
 	}
 
 	var finalErr error

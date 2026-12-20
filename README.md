@@ -196,7 +196,9 @@ TCP 成功只能说明端口可达。不同网络可能复用相同的内网地�
 
 参考 OpenSSH 客户端习惯，使用 `-v`、`-vv` 或 `-vvv`（兼容 `--v`、`--vv`、`--vvv` 及 `-v -v` 叠加）向 `stderr` 输出脱敏诊断信息，不影响 `stdout` 承载 SSH 数据流；建连失败或会话中途异常断开时也会记录阶段耗时与流量：
 
-- **首包响应保护**：代理返回建连成功后，若远端目标在 `--connect-timeout`（默认 10s）内未发回任何首字节（内网机假死或隧道卡住），自动断开并输出 `did not respond` 错误。
+- **首包响应保护**。连接建立后，程序重新计时，等待远端首字节。识别到客户端以 `SSH-2.0-` 开头时，服务端必须在同一个 `--connect-timeout` 期限内发完有效的 SSH 版本行（默认 10s）。欢迎文字、半行版本信息均不会延长期限。其他 TCP 流量仍按首字节判断。
+- **SSH 启动响应保护**。隧道建立后的第一个 `--connect-timeout` 是观察期。双方交换版本后，如果观察期结束时最后一段数据由客户端发出，程序会从该次发送起给远端一个完整的响应期限。期间任一方向再有流量即解除这次等待。比如默认配置下，第 2 秒发出请求后一直没有流量，约第 12 秒会报 `sent no response` 并断开。观察期后发起的新请求不触发此检查。
+- **适用范围**。程序只能观察数据方向，无法从加密流量判断登录是否完成。若正常操作在启动期内发送数据后需要长时间静默（例如远端认证很慢或执行无输出的命令），可增大 `--connect-timeout`。OpenSSH 的 `ConnectTimeout` 可另行限制初始握手和密钥交换。启动保护结束后仍可用 `--idle-timeout` 控制会话空闲时长，默认关闭。
 - **死连接检测**：TCP KeepAlive（15s 空闲 + 5s×3 探测）、HTTP/2 PING（15s+10s）、HTTP/3 QUIC（15s 保活 / 30s 超时）与 SSH 跳板 `keepalive@openssh.com`（15s+10s）自动断开僵死链路。
 - **半关闭与空闲超时**：本地 `stdin` 关闭后对端若在 `min(connect-timeout, 5s)` 内无响应且不再下发数据，自动强制断开；按需配置 `--idle-timeout` 可限制无数据空闲超时。
 
@@ -334,7 +336,7 @@ ssh-ferry cache reset                   # 清空并轮换缓存密钥，不影�
 | 第三个位置参数 | `SSH_PROXY_SERVER` | 已设置的默认节点，无内置地址 |
 | `--protocol` | `SSH_PROXY_PROTOCOL` | 覆盖节点的传输协议 |
 | `--direct-timeout` | `SSH_PROXY_TIMEOUT` | `150ms`，也接受 `0.15` 秒 |
-| `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，限制建连及隧道建立后的首包响应超时 |
+| `--connect-timeout` | `SSH_PROXY_CONNECT_TIMEOUT` | `10s`，分别限制建连、首包或 SSH 版本行等待及 SSH 启动响应等待 |
 | `--fallback-delay` | `SSH_PROXY_FALLBACK_DELAY` | `200ms` |
 | `--idle-timeout` | `SSH_FERRY_IDLE_TIMEOUT` | `0s`（关闭），设置会话无数据自动断开超时，如 `2m` |
 | `--preconnect` | JSON 的 `preconnect` | `true`，自动模式允许提前握手 |

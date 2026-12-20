@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -234,5 +235,135 @@ func TestSSHJumpKeepAliveDisconnectsHungJump(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "[ssh-ferry] disconnected") {
 		t.Fatalf("missing keepalive disconnect log: %s", stderr.String())
+	}
+}
+
+func TestRelayIdentificationTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, client, server, want string
+	}{
+		{"partial", testBanner, "SSH-2.0-unfinished", "SSH identification"},
+		{"notice", testBanner, "maintenance\r\n", "SSH identification"},
+		{"complete", testBanner, "notice\r\n" + testBanner, ""},
+		{"other-protocol", "hello", "world", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := net.Pipe()
+				defer peer.Close()
+				defer local.Close()
+				in, input := io.Pipe()
+				defer input.Close()
+				defer in.Close()
+				var out bytes.Buffer
+				done := make(chan error, 1)
+				go func() {
+					done <- relaySession(&stream{Reader: local, Writer: local, close: local.Close, fin: local.Close}, in, &out, relayOptions{
+						target: "host.test:22", via: "direct", firstByteLimit: 100 * time.Millisecond,
+					})
+				}()
+				peer.SetDeadline(time.Now().Add(time.Second))
+				for _, c := range []byte(tc.client) {
+					if _, err := input.Write([]byte{c}); err != nil {
+						t.Fatal(err)
+					}
+					var b [1]byte
+					if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != c {
+						t.Fatal("client stream changed", err)
+					}
+				}
+				for _, c := range []byte(tc.server) {
+					if _, err := peer.Write([]byte{c}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				select {
+				case err := <-done:
+					if tc.want == "" || err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("unexpected early exit: %v", err)
+					}
+				case <-time.After(250 * time.Millisecond):
+					peer.Close()
+					err := <-done
+					if tc.want != "" || err != nil {
+						t.Fatalf("missing timeout or unexpected error: %v", err)
+					}
+				}
+				if out.String() != tc.server {
+					t.Fatal("server stream changed")
+				}
+			})
+		})
+	}
+}
+
+func TestSSHStartupResponse(t *testing.T) {
+	for _, tc := range []string{"stalled", "reply", "later-upload", "non-ssh", "continued-upload", "delayed-reply"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := net.Pipe()
+				defer peer.Close()
+				defer local.Close()
+				in, input := io.Pipe()
+				defer input.Close()
+				defer in.Close()
+				done := make(chan error, 1)
+				const limit = 160 * time.Millisecond
+				go func() {
+					done <- relaySession(&stream{Reader: local, Writer: local, close: local.Close, fin: local.Close}, in, io.Discard, relayOptions{
+						target: "host.test:22", via: "direct", firstByteLimit: limit,
+					})
+				}()
+				peer.SetDeadline(time.Now().Add(2 * time.Second))
+				send := func(data string) {
+					t.Helper()
+					if _, err := io.WriteString(input, data); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.CopyN(io.Discard, peer, int64(len(data))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc == "non-ssh" {
+					send("other\r\n")
+				} else {
+					send(testBanner)
+				}
+				if _, err := io.WriteString(peer, testBanner); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(limit / 3)
+				send("request")
+				if tc == "continued-upload" || tc == "delayed-reply" {
+					time.Sleep(limit * 5 / 6)
+					if tc == "continued-upload" {
+						send("more")
+					} else if _, err := io.WriteString(peer, "late reply"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc == "reply" || tc == "later-upload" {
+					time.Sleep(limit / 4)
+					if _, err := io.WriteString(peer, "reply"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc == "later-upload" {
+					time.Sleep(limit)
+					send("later")
+				}
+				select {
+				case err := <-done:
+					if tc != "stalled" || err == nil || !strings.Contains(err.Error(), "no response") {
+						t.Fatalf("unexpected exit: %v", err)
+					}
+				case <-time.After(2 * limit):
+					peer.Close()
+					if err := <-done; err != nil || tc == "stalled" {
+						t.Fatalf("unexpected result: %v", err)
+					}
+				}
+			})
+		})
 	}
 }
